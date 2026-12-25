@@ -143,6 +143,9 @@ class TestSkillModePerClient(FacCloudCallerTestCase):
         settings = frappe.get_single("Assistant Core Settings")
         settings.skill_mode = "replace"  # an administrator picks replace mode in FAC Admin
         settings.save(ignore_permissions=True)
+        # //// Neoffice — upstream calls the endpoint as a Website User, which our endpoint refuses (_is_desk_user).
+        # //// The caller is a desk user here. Keep for as long as portal accounts are refused.
+        self.user = self.make_desk_user("fac-cloud-desk")
         token = _mint(self.user, self.fac_cloud_client)
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
         set_request(

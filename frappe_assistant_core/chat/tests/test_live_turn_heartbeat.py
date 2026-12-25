@@ -248,8 +248,10 @@ class TestMarkTurnInterrupted(BaseAssistantTest):
         from frappe_assistant_core.chat.api import chat as chat_api
 
         self.assertIs(chat_api.mark_turn_interrupted, live_turn.mark_turn_interrupted)
+        # //// Neoffice — our Frappe keeps the allowed methods as a tuple, upstream's Frappe 15 as a list.
+        # //// To drop once upstream compares without the container.
         self.assertEqual(
-            frappe.allowed_http_methods_for_whitelisted_func[live_turn.mark_turn_interrupted], ["POST"]
+            tuple(frappe.allowed_http_methods_for_whitelisted_func[live_turn.mark_turn_interrupted]), ("POST",)
         )
 
 

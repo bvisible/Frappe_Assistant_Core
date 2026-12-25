@@ -98,6 +98,10 @@ class FacCloudCallerTestCase(BaseAssistantTest):
 
     def setUp(self):
         super().setUp()
+        # //// Neoffice — upstream leaves the session on this user, which the rollback removes. Our frappe.sendmail
+        # //// signs with the session user's full name, so the next module that creates a user broke on it.
+        # //// To drop once upstream gives the session back.
+        self.addCleanup(frappe.set_user, "Administrator")
         self.user = self.make_throwaway_user("fac-cloud-gate")
 
         # FAC Cloud's client may already exist on a site that has registered with

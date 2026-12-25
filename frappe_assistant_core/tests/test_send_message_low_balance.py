@@ -177,7 +177,9 @@ class TestSendMessageLowBalance(BaseAssistantTest):
         with patch.object(messages, "start_turn") as start_turn:
             messages.send_message(session_id=self.sid, message="hi", confirm_low_balance="1")
 
-        self.assertEqual(start_turn.call_args.kwargs.get("confirm_low_balance"), "1")
+        # //// Neoffice — our Frappe 15 casts the argument to the annotated bool before the function runs, so the
+        # //// flag arrives as True; upstream's assertion reads the raw "1". To drop once upstream accepts both.
+        self.assertIn(start_turn.call_args.kwargs.get("confirm_low_balance"), (True, "1"))
 
 
 class TestDiscardOnTheRelaysOwnConnection(BaseAssistantTest):
