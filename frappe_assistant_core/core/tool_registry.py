@@ -379,14 +379,21 @@ class ToolRegistry:
             plugin_manager = get_plugin_manager()
             enabled_plugins = plugin_manager.get_enabled_plugins()
 
-            if "custom_tools" not in enabled_plugins:
+            # //// Neoffice — upstream returned here when custom_tools is off, so an installed app could serve no tool
+            # without switching on every tool of every app. A tool named in the `assistant_core_tools` hook now
+            # belongs to the core set: it follows the core plugin and its own FAC Tool Configuration, as a core
+            # tool does. `assistant_tools` keeps upstream's rule. To remove once upstream lets an app register one
+            # tool by itself.
+            tool_paths = []
+            if "core" in enabled_plugins:
+                tool_paths += [(path, "core") for path in frappe.get_hooks("assistant_core_tools") or []]
+
+            if "custom_tools" in enabled_plugins:
+                tool_paths += [(path, "custom_tools") for path in frappe.get_hooks("assistant_tools") or []]
+            else:
                 self.logger.debug("custom_tools plugin is disabled, skipping external tool discovery")
-                return external_tools
 
-            # Get assistant_tools from hooks
-            assistant_tools = frappe.get_hooks("assistant_tools") or []
-
-            for tool_path in assistant_tools:
+            for tool_path, plugin_name in tool_paths:
                 try:
                     # Import the tool class
                     module_path, class_name = tool_path.rsplit(".", 1)
@@ -404,7 +411,7 @@ class ToolRegistry:
                         # reference to an unassigned local.
                         tool_info = ToolInfo(
                             name=tool_instance.name,
-                            plugin_name="custom_tools",  # Use actual plugin name for proper enable/disable tracking
+                            plugin_name=plugin_name,  # Use actual plugin name for proper enable/disable tracking
                             description=tool_instance.description,
                             instance=tool_instance,
                         )
@@ -416,7 +423,10 @@ class ToolRegistry:
                         )
 
                 except Exception as e:
-                    self.logger.debug(f"Failed to load external tool from '{tool_path}': {e}")
+                    # //// Neoffice — a tool of the core set that does not load is missed by somebody: say it louder
+                    # than upstream's debug line, which stays the rule for `assistant_tools`.
+                    log = self.logger.warning if plugin_name == "core" else self.logger.debug
+                    log(f"Failed to load external tool from '{tool_path}': {e}")
 
         except Exception as e:
             self.logger.debug(f"Error loading external tools: {e}")

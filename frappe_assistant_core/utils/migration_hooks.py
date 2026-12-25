@@ -1062,7 +1062,11 @@ def _get_external_tools_for_sync() -> dict:
     external_tools = {}
 
     try:
-        assistant_tools_hooks = frappe.get_hooks("assistant_tools") or []
+        # //// Neoffice — the tools an app adds to the core set (core/tool_registry.py) get their configuration row too,
+        # so an administrator can switch one off or limit it to a role like any other tool.
+        assistant_tools_hooks = (frappe.get_hooks("assistant_core_tools") or []) + (
+            frappe.get_hooks("assistant_tools") or []
+        )
         for tool_path in assistant_tools_hooks:
             try:
                 parts = tool_path.rsplit(".", 1)
