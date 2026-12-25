@@ -140,7 +140,7 @@ def initialize_spa() -> dict:
     return {
         "access": access,
         "quota": quota,
-        "capabilities": capabilities or _default_capabilities(),
+        "capabilities": _with_default_discovery(capabilities or _default_capabilities()),
         "user_auth": _format_user_auth(user_auth, settings),
         "terms": _format_terms(ar_results.get("terms"), is_admin),
         "onboarding": None,  # Retained for backward compat (mobile). Onboarding chat removed.
@@ -149,7 +149,24 @@ def initialize_spa() -> dict:
         # None when nothing is owed, and for non-admins who could not act on it.
         "outstanding": ar_results.get("outstanding"),
         "system_timezone": get_system_timezone(),
+        # the largest chat attachment, so the composer can say so before uploading (#33987)
+        "upload_limit": _upload_limit(),
+        # The composer's auto-approve switch. Read after the capabilities above are cached,
+        # since whether the runtime offers the mode comes from that cache.
+        "approval_mode": _approval_mode_state(),
     }
+
+
+def _approval_mode_state() -> dict:
+    from frappe_assistant_core.chat.approval_mode import state
+
+    return state(frappe.session.user)
+
+
+def _upload_limit() -> int:
+    from frappe_assistant_core.chat.api.settings.uploads import _chat_upload_limit
+
+    return _chat_upload_limit()
 
 
 # ============================================================================
@@ -422,6 +439,18 @@ def _format_user_auth(user_auth: dict | None, settings: Document) -> dict:
 
 
 # ============================================================================
+# Helper: the default Your FAC powers
+# ============================================================================
+
+
+def _with_default_discovery(capabilities: dict) -> dict:
+    """Add the default Your FAC powers when AR sent none, so every site shows the ring."""
+    from frappe_assistant_core.chat.discovery_defaults import with_default_discovery
+
+    return with_default_discovery(capabilities)
+
+
+# ============================================================================
 # Helper: Default capabilities (fail-safe)
 # ============================================================================
 
@@ -448,6 +477,7 @@ def _default_capabilities() -> dict:
             "web_search": False,
             "project_documents": False,
             "project_memory": False,
+            "auto_approve": False,
         },
         "marketplace": {
             "marketplace_enabled": False,

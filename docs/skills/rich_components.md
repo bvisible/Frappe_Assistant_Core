@@ -6,6 +6,8 @@ Rich components render as interactive UI elements in the chat. Use them **sparin
 
 All components use triple-backtick code fences with a component name and optional attributes.
 
+Only `chart` takes a JSON body. Write every other component in the form shown below: attributes on the fence line, or markdown with `##` headings.
+
 ## Callout
 
 Highlighted notice box for important information.
@@ -154,6 +156,16 @@ Submit the invoice to finalize it and create GL entries.
 - `current` (optional) — highlight the active step (e.g., `current="2"`)
 - Each `##` heading becomes a step title; content below it becomes the step body
 
+A JSON list is also accepted, so a step can carry its own status (`complete`, `current`, `pending`):
+
+```steps title="Purchase Cycle"
+[{"title": "Purchase Order", "status": "complete"},
+ {"title": "Purchase Receipt", "status": "current", "description": "Ready to submit"},
+ {"title": "Purchase Invoice"}]
+```
+
+Prefer the heading form for guides. Use the JSON list to show how far a document chain has got.
+
 ## Accordion
 
 Collapsible sections for dense content that users can expand on demand.
@@ -173,6 +185,7 @@ Standard payment terms are Net 30. Three customers have custom terms.
 - Each `##` heading becomes a collapsible section title
 - Content between headings becomes the section body
 - First section is expanded by default
+- A JSON list of `{"title": …, "content": …}` objects is also accepted; `content` is markdown
 
 ## Tabs
 
@@ -192,6 +205,7 @@ Revenue: ₹1,02,50,000 | Orders: 384 | Average Order: ₹26,692
 - Each `##` heading becomes a tab name
 - Content between headings becomes the tab body
 - Useful for: period comparisons, plan options, module-by-module breakdowns
+- A JSON list of `{"label": …, "content": …}` objects is also accepted; `content` is markdown
 
 ## When to Use Each Component
 

@@ -27,6 +27,8 @@
   "execution_limits_info",
   "audit_log_section",
   "audit_log_retention_days",
+  "data_migration_section",
+  "max_import_rows",
   "ocr_tab",
   "ocr_section",
   "ocr_backend",
@@ -194,6 +196,19 @@
    "label": "Retention Period (Days)"
   },
   {
+   "fieldname": "data_migration_section",
+   "fieldtype": "Section Break",
+   "label": "Data Migration"
+  },
+  {
+   "default": "50000",
+   "description": "The most rows one import may have. FACO asks for a larger file to be split. 0 uses the default, 50,000.",
+   "fieldname": "max_import_rows",
+   "fieldtype": "Int",
+   "label": "Max Rows per Import",
+   "non_negative": 1
+  },
+  {
    "fieldname": "ocr_tab",
    "fieldtype": "Tab Break",
    "label": "OCR"
@@ -297,7 +312,7 @@
    "label": "MCP Protocol Version",
    "read_only": 1,
    "default": "2025-06-18",
-   "description": "MCP specification version this server implements. Currently supports 2025-06-18."
+   "description": "Newest revision answered by the initialize handshake; older handshake clients get their own revision. Clients on 2026-07-28 skip the handshake and are served on that revision."
   },
   {
    "fieldname": "mcp_transport_type",
@@ -314,7 +329,7 @@
   },
   {
    "default": "supplementary",
-   "description": "Supplementary: tools keep full descriptions, skills provide additional guidance. Replace: tool descriptions are minimized when a skill exists, saving tokens.",
+   "description": "Supplementary: tools keep full descriptions, skills provide additional guidance. Replace: FAC Chat gets one-line tool descriptions and loads the matching skill when needed, saving tokens. Other AI clients always get full tool descriptions.",
    "fieldname": "skill_mode",
    "fieldtype": "Select",
    "label": "Skill Mode",
@@ -414,7 +429,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-01-21 10:00:00.000000",
+ "modified": "2026-11-27 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Assistant Core",
  "name": "Assistant Core Settings",

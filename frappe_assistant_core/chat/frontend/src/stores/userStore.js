@@ -1,9 +1,11 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import { api } from "@/api/client";
+import { useApprovalModeStore } from "@/stores/approvalModeStore";
 import { useProjectsStore } from "@/stores/projectsStore";
 import { logger } from "@/utils/logger";
 import { siteRefusal } from "@/utils/siteRefusal";
+import { setUploadLimit } from "@/utils/uploadLimit";
 
 export const useUserStore = defineStore("user", () => {
 	// State
@@ -34,6 +36,8 @@ export const useUserStore = defineStore("user", () => {
 	const memoryEnabled = ref(false); // default false — no onboarding without memory app
 	const workflowsEnabled = ref(false); // default false — no workflows without workflows app
 	const privacyConsentComplete = ref(false); // default false — must complete privacy consent screen
+	// Settings → Home switch for progress, plus the stored discovery state.
+	const discoveryPrefs = ref(null);
 
 	// AR's terms gate. Blocks stream_chat AND list_available_models, so this is
 	// app-level rather than a model-picker concern. Defaults to "not blocked":
@@ -192,11 +196,16 @@ export const useUserStore = defineStore("user", () => {
 	 * Load the caller's own credit cap so the meter can show what will actually
 	 * block them. Fails soft: with no result the meter falls back to the team
 	 * pool, which is the right number for members who share it.
+	 *
+	 * Asks nothing until registration is ready, and treats `no_seat` (no billed seat) and
+	 * `unavailable` (FAC Cloud could not answer) as no figure. A `stale` figure is kept as is.
 	 */
 	async function loadMyCreditStatus() {
+		if (registrationStatus.value !== "ready") return;
 		try {
 			const result = await api.users.getMyCreditStatus();
-			myCreditStatus.value = result && !result.error ? result : null;
+			const usable = result && !result.error && !result.no_seat && !result.unavailable;
+			myCreditStatus.value = usable ? result : null;
 		} catch (err) {
 			logger.warn("Failed to load personal credit status:", err);
 			myCreditStatus.value = null;
@@ -412,6 +421,8 @@ export const useUserStore = defineStore("user", () => {
 			// and `if (data.outstanding)` would leave a settled balance showing
 			// until the next full reload.
 			outstanding.value = data.outstanding || null;
+			setUploadLimit(data.upload_limit);
+			useApprovalModeStore().apply(data.approval_mode);
 
 			// Hydrate capabilities
 			if (data.capabilities) {
@@ -425,6 +436,7 @@ export const useUserStore = defineStore("user", () => {
 			if (access.preferences) {
 				privacyConsentComplete.value =
 					access.preferences.privacy_consent_complete || false;
+				discoveryPrefs.value = access.preferences.discovery || null;
 			}
 
 			// Hydrate user auth
@@ -498,6 +510,7 @@ export const useUserStore = defineStore("user", () => {
 		memoryEnabled,
 		workflowsEnabled,
 		privacyConsentComplete,
+		discoveryPrefs,
 		zeroRetention,
 		termsState,
 		outstanding,

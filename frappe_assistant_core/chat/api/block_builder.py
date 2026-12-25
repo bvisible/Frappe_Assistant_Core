@@ -22,6 +22,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import frappe
+
 # Tools whose execution is internal plumbing — rendered as slim indicators,
 # not full expandable cards. `delegate` is one: the plan rail shows the
 # delegated work; `propose_build_plan` is another: its card shows the plan. Must match the frontend's INTERNAL_TOOLS
@@ -55,6 +57,83 @@ _STRUCTURAL_RESULT_KEYS = frozenset(
         "error",
     }
 )
+
+
+# What the runtime sends for the tool calls a script made (run_script): assistant_runtime's
+# agent/script_steps.py keeps a run to 40 steps and 16,000 characters. The same limits are held
+# here, so a runtime that sends more cannot grow a block or a socket frame past them.
+MAX_SCRIPT_STEPS = 40
+MAX_SCRIPT_STEPS_CHARS = 24000
+MAX_SCRIPT_STEP_ERROR_CHARS = 300
+_SCRIPT_STEP_KEYS = ("tool_name", "input", "status", "duration_ms", "count", "returned", "result", "error")
+
+
+def _json_size(value: Any) -> int | None:
+    """The length of ``value`` as JSON, or None when JSON has no form for a number in it.
+
+    A non-Latin character counts as one, the way the runtime counts it: counted as an escape it
+    is six, and a run of Hindi or Arabic records would read as several times its size.
+    """
+    try:
+        return len(json.dumps(value, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError):
+        return None
+
+
+def _bare_script_step(step: dict) -> dict:
+    """A step without its preview and arguments: its counts, and the reason if it failed."""
+    error = step.get("error")
+    return {
+        **step,
+        "result": None,
+        "input": {},
+        "error": error[:MAX_SCRIPT_STEP_ERROR_CHARS] if isinstance(error, str) else None,
+    }
+
+
+def clean_script_steps(steps: Any) -> list[dict]:
+    """A script's steps as stored on its block and sent to the browser; empty when there are none.
+
+    Anything that is not a list of steps with a tool name is dropped, not raised: the steps are
+    for show, and the script's own result still completes the tool call. Steps that are too
+    large, or that hold a number JSON has no form for, lose their previews and arguments and
+    keep their counts.
+    """
+    if not isinstance(steps, list):
+        return []
+    cleaned = [
+        {key: step.get(key) for key in _SCRIPT_STEP_KEYS}
+        for step in steps[:MAX_SCRIPT_STEPS]
+        if isinstance(step, dict) and isinstance(step.get("tool_name"), str)
+    ]
+    size = _json_size(cleaned)
+    if size is None or size > MAX_SCRIPT_STEPS_CHARS:
+        cleaned = [_bare_script_step(step) for step in cleaned]
+        if _json_size(cleaned) is None:
+            return []
+    return cleaned
+
+
+# Suggested replies (#35327): the short answers a reply offered, shown as buttons under it. The
+# runtime keeps them to three of 80 characters; the same limits are held here.
+SUGGESTED_REPLIES_BLOCK = "suggested_replies"
+MAX_SUGGESTED_REPLIES = 3
+MAX_SUGGESTED_REPLY_CHARS = 80
+
+
+def clean_suggested_replies(replies: Any) -> list[str]:
+    """The suggested replies to store and show: non-empty, single-line strings, deduplicated,
+    within the limits. Anything else is dropped, not raised: the buttons are a convenience."""
+    if not isinstance(replies, list):
+        return []
+    clean: list[str] = []
+    for reply in replies:
+        if not isinstance(reply, str):
+            continue
+        text = " ".join(reply.split())
+        if text and len(text) <= MAX_SUGGESTED_REPLY_CHARS and text.lower() not in (c.lower() for c in clean):
+            clean.append(text)
+    return clean[:MAX_SUGGESTED_REPLIES]
 
 
 def _generate_id(prefix: str = "block") -> str:
@@ -220,6 +299,32 @@ class BlockBuilder:
         if status == "success" and resolved_tool_name == "generate_document":
             self._maybe_attach_generated_document(result)
 
+    def set_suggested_replies(self, replies: list[str]) -> None:
+        """Put the reply's suggested answers on it (``replies`` cleaned by
+        ``clean_suggested_replies``), replacing any earlier set."""
+        self.blocks = [b for b in self.blocks if b.get("type") != SUGGESTED_REPLIES_BLOCK]
+        if replies:
+            self.blocks.append(
+                {
+                    "type": SUGGESTED_REPLIES_BLOCK,
+                    "id": _generate_id(SUGGESTED_REPLIES_BLOCK),
+                    "replies": replies,
+                }
+            )
+
+    def add_script_steps(self, tool_id: str, steps: list[dict], calls: Any = None) -> dict | None:
+        """Put the calls a script made on its tool block. ``steps`` has been through
+        ``clean_script_steps``; ``calls`` is how many calls the script made in all, which is more
+        than the steps when it looped past what is listed. Returns the block, or None when the
+        script has none."""
+        for block in reversed(self.blocks):
+            if block.get("type") == "tool_call" and block.get("id") == tool_id:
+                block["steps"] = steps
+                if isinstance(calls, int) and not isinstance(calls, bool) and calls > len(steps):
+                    block["calls"] = calls
+                return block
+        return None
+
     def _maybe_attach_generated_document(self, result: Any) -> None:
         if not isinstance(result, dict):
             return
@@ -337,6 +442,14 @@ class BlockBuilder:
                 "action": data.get("action"),
             }
         )
+
+    def add_changes_made(self, changes: list[dict]) -> None:
+        """Join the records the agent created to this message's ``changes_made`` block.
+
+        Goes through the builder, not the row, so the stream-end snapshot keeps it;
+        a change already listed (seeded from the row) keeps its ``undone`` flag.
+        """
+        merge_changes_block(self.blocks, changes)
 
     def add_sources(self, sources: list[dict]) -> None:
         """Attach (or replace) the RAG citation sources block for this turn.
@@ -495,3 +608,110 @@ def _extract_text_result(result: Any) -> str | None:
                 texts.append(item["text"])
         return ", ".join(texts) if texts else str(result)
     return str(result)
+
+
+CHANGES_BLOCK = "changes_made"
+
+
+def _read_message_blocks(message: str) -> list[dict]:
+    raw = frappe.db.get_value("FAC Chat Message", message, "blocks")
+    try:
+        blocks = json.loads(raw) if raw else []
+    except (ValueError, TypeError):
+        return []
+    return blocks if isinstance(blocks, list) else []
+
+
+def _write_message_blocks(message: str, blocks: list[dict]) -> None:
+    frappe.db.set_value("FAC Chat Message", message, "blocks", json.dumps(blocks))
+
+
+# The changes a block may list: a record the chat created, which Undo deletes, and a record it
+# updated in auto-approve mode, which has no Undo (the earlier values are not kept).
+_CHANGE_KINDS = {"create": "delete", "update": None}
+
+
+def normalise_changes(changes: Any) -> list[dict]:
+    """The changes AR reported that are safe to list and to offer Undo for.
+
+    AR's payload is untrusted input to the block that gates ``undo_change``'s deletes. Only
+    entries with a non-empty string doctype and name survive, with an action/undo pair of
+    ``_CHANGE_KINDS``; an entry naming any other action or undo is dropped. Only doctype,
+    name, action and undo are kept (the block adds ``undone``).
+    """
+    if not isinstance(changes, list):
+        return []
+    clean = []
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        doctype, name = change.get("doctype"), change.get("name")
+        if not (isinstance(doctype, str) and doctype and isinstance(name, str) and name):
+            continue
+        action = change.get("action", "create")
+        if action not in _CHANGE_KINDS or change.get("undo", "delete") != _CHANGE_KINDS[action]:
+            continue
+        clean.append({"doctype": doctype, "name": name, "action": action, "undo": _CHANGE_KINDS[action]})
+    return clean
+
+
+def merge_changes_block(blocks: list[dict], changes: Any) -> None:
+    """Join ``changes`` to the ``changes_made`` block in ``blocks`` (made if absent), in place.
+
+    Normalises first, then deduplicates on (doctype, name); a change already listed keeps its
+    ``undone`` flag. Adds no block when nothing valid remains.
+    """
+    changes = normalise_changes(changes)
+    block = next((b for b in blocks if b.get("type") == CHANGES_BLOCK), None)
+    if block is None:
+        if not changes:
+            return
+        block = {"type": CHANGES_BLOCK, "id": _generate_id(CHANGES_BLOCK), "changes": []}
+        blocks.append(block)
+    known = {(c.get("doctype"), c.get("name")) for c in block["changes"]}
+    for change in changes:
+        key = (change["doctype"], change["name"])
+        if key in known:
+            continue
+        known.add(key)
+        block["changes"].append({**change, "undone": False})
+
+
+def add_changes_made(message: str, changes: list[dict]) -> None:
+    """Record the records a chat turn created, so the SPA can offer Undo.
+
+    ``message`` is the FAC Chat Message row name. A message carries one
+    ``changes_made`` block: later changes join it, deduplicated on (doctype, name).
+    """
+    blocks = _read_message_blocks(message)
+    merge_changes_block(blocks, changes)
+    _write_message_blocks(message, blocks)
+
+
+def find_open_change(message: str, doctype: str, name: str) -> dict | None:
+    """The not-yet-undone change listed for (doctype, name) in the message's block, if any."""
+    for block in _read_message_blocks(message):
+        if block.get("type") != CHANGES_BLOCK:
+            continue
+        for change in block.get("changes", []):
+            if (
+                change.get("doctype") == doctype
+                and change.get("name") == name
+                and not change.get("undone")
+                # Only a record the chat created can be undone: Undo deletes it.
+                and change.get("undo") == "delete"
+            ):
+                return change
+    return None
+
+
+def mark_change_undone(message: str, doctype: str, name: str) -> None:
+    """Flag the listed change as undone so a second Undo is refused."""
+    blocks = _read_message_blocks(message)
+    for block in blocks:
+        if block.get("type") != CHANGES_BLOCK:
+            continue
+        for change in block.get("changes", []):
+            if change.get("doctype") == doctype and change.get("name") == name:
+                change["undone"] = True
+    _write_message_blocks(message, blocks)

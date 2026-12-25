@@ -22,11 +22,12 @@ Confirm Send Email Tool for Core Plugin.
 Sends a Communication draft that was created by send_email tool.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 import frappe
-from frappe import _
+from frappe import _, _lt
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.plugins.core.tools.send_email import sending_question
 
 
 class ConfirmSendEmail(BaseTool):
@@ -84,6 +85,7 @@ Agent: "D'accord, je vais envoyer l'email!"  ← MAUVAIS - pas de tool call!
 Français: oui, ouais, ok, d'accord, vas-y, envoie, confirme, go
 Anglais: yes, yeah, okay, send, confirm, go ahead, sure"""
 		self.requires_permission = "Email"
+		self.confirmation_verb = _lt("Send")
 
 		self.inputSchema = {
 			"type": "object",
@@ -121,6 +123,26 @@ Anglais: yes, yeah, okay, send, confirm, go ahead, sure"""
 			},
 			"required": ["communication_id"]
 		}
+
+	def confirmation(self, arguments: Dict[str, Any]) -> Optional[str]:
+		"""Ask before the draft goes out, naming who receives it once the requested modifications are made.
+
+		None when there is nothing to send, or a draft the user may not read: execute() answers those.
+		"""
+		name = arguments.get("communication_id") if isinstance(arguments, dict) else None
+		if not isinstance(name, str) or not name.strip():
+			return None
+		if not frappe.db.exists("Communication", name) or not frappe.has_permission("Communication", "read", doc=name):
+			return None
+		draft = frappe.db.get_value(
+			"Communication", name, ["recipients", "cc", "bcc", "subject", "email_status"], as_dict=True
+		)
+		if draft.email_status in ("Sent", "Delivered"):
+			return None
+		changes = arguments.get("modifications")
+		if isinstance(changes, dict):
+			draft.update({key: changes[key] for key in ("recipients", "cc", "bcc", "subject") if key in changes})
+		return sending_question(draft.recipients, draft.cc, draft.bcc, draft.subject)
 
 	def execute(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
 		"""Send the email draft"""

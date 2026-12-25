@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import frappe
 from frappe import _, _lt
-from frappe.utils import add_days, fmt_money, get_datetime, now_datetime, today
+from frappe.utils import add_days, add_to_date, fmt_money, get_datetime, now_datetime, today
 
 from frappe_assistant_core.chat.home_preferences import load_home_preferences
 from frappe_assistant_core.plugins.core.tools.get_pending_approvals import (
@@ -28,7 +28,7 @@ LENS_ROLES: dict[str, tuple[str, ...]] = {
     "sales": ("Sales Manager", "Sales User"),
     "stock": ("Stock Manager", "Stock User", "Purchase Manager", "Purchase User", "Item Manager"),
     "hr": ("HR Manager", "HR User"),
-    "support": ("Support Team", "Helpdesk Agent"),
+    "support": ("Support Team", "Agent", "Agent Manager"),
 }
 
 LENS_AREA = {
@@ -50,6 +50,10 @@ QUOTATION_WINDOW_DAYS = 7
 STALE_LEAD_DAYS = 14
 LEAVE_START_WINDOW_DAYS = 3
 REORDER_ITEMS_LIMIT = 500
+STALE_DRAFT_DAYS = 7
+TICKET_SLA_WINDOW_HOURS = 4
+FAILED_EMAIL_DAYS = 7
+FAILED_JOB_HOURS = 24
 ERROR_LOG_INTERVAL = 3600
 ERROR_KEY_PREFIX = "fac_home_signals_err:"
 
@@ -306,6 +310,15 @@ def _company_scoped(filters: dict, company: str | None) -> dict:
     return {**filters, "company": company} if company else filters
 
 
+def _company_ask(ask: str, company: str | None) -> str:
+    """``ask`` scoped like a ``_company_scoped`` count.
+
+    The company is labelled as the Company: "sales orders for GLOBOZOR" reads as a
+    customer, and FACO then searches for a customer of that name.
+    """
+    return _("{0} (Company: {1})").format(ask, company) if company else ask
+
+
 def _invoice_rows(doctype: str, filters: dict, user: str, extra_fields: list[str]) -> list[dict]:
     """Outstanding invoices ``user`` may read, with the figure and its own currency.
 
@@ -365,11 +378,7 @@ def _overdue_receivables(user: str, company: str | None) -> SignalResult | None:
         count=count,
         title=_("invoice overdue by 60+ days") if count == 1 else _("invoices overdue by 60+ days"),
         detail=detail,
-        ask=(
-            _("Show invoices for {0} overdue by more than 60 days, by customer").format(company)
-            if company
-            else _("Show invoices overdue by more than 60 days, by customer")
-        ),
+        ask=_company_ask(_("Show unpaid sales invoices overdue by more than 60 days, by customer"), company),
         action=_("See who owes it"),
         source=_("Sales Invoice"),
         amount=amount,
@@ -396,11 +405,7 @@ def _payables_due(user: str, company: str | None) -> SignalResult | None:
         count=count,
         title=_("bill due in the next 7 days") if count == 1 else _("bills due in the next 7 days"),
         detail=_("{0} falls due in the next 7 days").format(text) if text else _("Due in the next 7 days"),
-        ask=(
-            _("Which purchase invoices for {0} fall due in the next 7 days?").format(company)
-            if company
-            else _("Which purchase invoices fall due in the next 7 days?")
-        ),
+        ask=_company_ask(_("Which unpaid purchase invoices fall due in the next 7 days?"), company),
         action=_("See what's due"),
         source=_("Purchase Invoice"),
         amount=amount,
@@ -416,11 +421,7 @@ def _unreconciled_bank(user: str, company: str | None) -> SignalResult | None:
         count=count,
         title=_("bank line unreconciled") if count == 1 else _("bank lines unreconciled"),
         detail=_("Bank transactions not yet matched to a ledger entry"),
-        ask=(
-            _("Which bank transactions for {0} are still unreconciled?").format(company)
-            if company
-            else _("Which bank transactions are still unreconciled?")
-        ),
+        ask=_company_ask(_("Which bank transactions are still unreconciled?"), company),
         action=_("See unmatched lines"),
         source=_("Bank Transaction"),
     )
@@ -468,10 +469,12 @@ def _late_sales_orders(user: str, company: str | None) -> SignalResult | None:
         if count == 1
         else _("sales orders past their delivery date"),
         detail=_("Submitted orders that are not fully delivered"),
-        ask=(
-            _("Which sales orders for {0} are past their delivery date?").format(company)
-            if company
-            else _("Which sales orders are past their delivery date?")
+        ask=_company_ask(
+            _(
+                "Which submitted sales orders are past their delivery date and not fully delivered, "
+                "leaving out those on hold, closed or completed?"
+            ),
+            company,
         ),
         action=_("See what's holding them"),
         source=_("Sales Order"),
@@ -517,16 +520,19 @@ def _stale_sources(user: str) -> list[tuple[str, Callable[[], dict]]]:
 
 def _stale_leads(user: str, company: str | None) -> SignalResult | None:
     cutoff = add_days(today(), -STALE_LEAD_DAYS)
-    count = 0
+    counts: dict[str, int] = {}
     for doctype, build_filters in _stale_sources(user):
         try:
             if not frappe.db.exists("DocType", doctype) or not frappe.has_permission(
                 doctype, "read", user=user
             ):
                 continue
-            count += count_visible(doctype, {**build_filters(), "modified": ["<", cutoff]}, user)
+            counts[doctype] = count_visible(doctype, {**build_filters(), "modified": ["<", cutoff]}, user)
         except Exception:
             _log_signal_error(f"stale_leads {doctype}")
+    count = sum(counts.values())
+    # Named like _stale_drafts: "leads and opportunities" leaves out CRM Leads and Deals.
+    doctypes = ", ".join(_(doctype) for doctype, n in counts.items() if n)
     return SignalResult(
         count=count,
         title=(
@@ -535,7 +541,9 @@ def _stale_leads(user: str, company: str | None) -> SignalResult | None:
             else _("leads and opportunities with no activity for 14 days")
         ),
         detail=_("Records you own that nobody has touched in two weeks"),
-        ask=_("Which of my leads and opportunities have had no activity for 14 days?"),
+        ask=_("Which of my open records in {0} have had no activity for {1} days?").format(
+            doctypes, STALE_LEAD_DAYS
+        ),
         action=_("See which ones"),
         source=_("Leads and opportunities"),
     )
@@ -588,11 +596,7 @@ def _below_reorder(user: str, company: str | None) -> SignalResult | None:
         count=count,
         title=_("item below its reorder level") if count == 1 else _("items below their reorder level"),
         detail=_("Stock has fallen under the reorder level of a warehouse"),
-        ask=(
-            _("Which items are below their reorder level in the warehouses of {0}?").format(company)
-            if company
-            else _("Which items are below their reorder level?")
-        ),
+        ask=_company_ask(_("Which items are below their reorder level?"), company),
         action=_("See which items"),
         source=_("Item"),
     )
@@ -616,10 +620,12 @@ def _late_purchase_orders(user: str, company: str | None) -> SignalResult | None
         count=count,
         title=_("purchase order is late") if count == 1 else _("purchase orders are late"),
         detail=_("Submitted orders past their required date that are not fully received"),
-        ask=(
-            _("Which purchase orders for {0} are late from suppliers?").format(company)
-            if company
-            else _("Which purchase orders are late from suppliers?")
+        ask=_company_ask(
+            _(
+                "Which submitted purchase orders are past their required date and not fully received, "
+                "leaving out those on hold, closed or completed?"
+            ),
+            company,
         ),
         action=_("See which orders"),
         source=_("Purchase Order"),
@@ -634,11 +640,7 @@ def _pending_material_requests(user: str, company: str | None) -> SignalResult |
         count=count,
         title=_("material request still pending") if count == 1 else _("material requests still pending"),
         detail=_("Submitted requests that nobody has ordered or issued yet"),
-        ask=(
-            _("Show material requests for {0} that are still pending").format(company)
-            if company
-            else _("Show material requests that are still pending")
-        ),
+        ask=_company_ask(_("Show submitted material requests that are still pending"), company),
         action=_("Review them"),
         source=_("Material Request"),
     )
@@ -696,6 +698,191 @@ def _expense_claims_to_approve(user: str, company: str | None) -> SignalResult |
         ask=_("Show expense claims waiting for my approval"),
         action=_("Review them"),
         source=_("Expense Claim"),
+    )
+
+
+def _unread_mentions(user: str, company: str | None) -> SignalResult | None:
+    count = count_visible("Notification Log", {"for_user": user, "type": "Mention", "read": 0}, user)
+    return SignalResult(
+        count=count,
+        title=_("unread mention of you") if count == 1 else _("unread mentions of you"),
+        detail=_("Comments where someone @mentioned you"),
+        ask=_("Show the unread mentions of me"),
+        action=_("See who mentioned you"),
+        source=_("Notification Log"),
+    )
+
+
+# Submittable documents people commonly start and forget; a DocType under an active workflow is
+# left out, because its draft may be waiting on someone else rather than on its owner.
+STALE_DRAFT_DOCTYPES = (
+    "Quotation",
+    "Sales Order",
+    "Sales Invoice",
+    "Delivery Note",
+    "Purchase Order",
+    "Purchase Invoice",
+    "Purchase Receipt",
+    "Payment Entry",
+    "Journal Entry",
+    "Stock Entry",
+    "Material Request",
+)
+
+
+def _stale_drafts(user: str, company: str | None) -> SignalResult | None:
+    cutoff = add_days(today(), -STALE_DRAFT_DAYS)
+    counts: dict[str, int] = {}
+    for doctype in STALE_DRAFT_DOCTYPES:
+        try:
+            if not frappe.db.exists("DocType", doctype) or not frappe.has_permission(
+                doctype, "read", user=user
+            ):
+                continue
+            if frappe.db.exists("Workflow", {"document_type": doctype, "is_active": 1}):
+                continue
+            filters = _company_scoped({"owner": user, "docstatus": 0, "modified": ["<", cutoff]}, company)
+            counts[doctype] = count_visible(doctype, filters, user)
+        except Exception:
+            _log_signal_error(f"stale_drafts {doctype}")
+    count = sum(counts.values())
+    if not count:
+        return None
+    top_doctype = max(counts, key=counts.get)
+    # The ask names exactly the DocTypes counted, so FACO's answer matches the number.
+    doctypes = ", ".join(_(doctype) for doctype, n in counts.items() if n)
+    days = STALE_DRAFT_DAYS
+    return SignalResult(
+        count=count,
+        title=(
+            _("draft you started and never submitted")
+            if count == 1
+            else _("drafts you started and never submitted")
+        ),
+        detail=_("Mostly {0}; none touched for {1} days").format(_(top_doctype), STALE_DRAFT_DAYS),
+        ask=_company_ask(
+            _("Which of my draft {0} have not been touched for {1} days?").format(doctypes, days), company
+        ),
+        action=_("Finish or delete them"),
+        source=_(top_doctype),
+    )
+
+
+def _delivered_not_billed(user: str, company: str | None) -> SignalResult | None:
+    count = count_visible(
+        "Delivery Note",
+        _company_scoped(
+            {
+                "docstatus": 1,
+                "is_return": 0,
+                # Branch transfers to the company's own customer are seldom invoiced.
+                "is_internal_customer": 0,
+                "status": ["in", ["To Bill", "Partially Billed"]],
+            },
+            company,
+        ),
+        user,
+    )
+    return SignalResult(
+        count=count,
+        title=(_("delivery not yet invoiced") if count == 1 else _("deliveries not yet invoiced")),
+        detail=_("Goods delivered to customers that are not fully billed"),
+        ask=_company_ask(
+            _(
+                "Which submitted delivery notes are not fully billed, leaving out returns and internal transfers?"
+            ),
+            company,
+        ),
+        action=_("Bill them"),
+        source=_("Delivery Note"),
+    )
+
+
+def _ticket_sla_due(user: str, company: str | None) -> SignalResult | None:
+    # Open is a status category from Helpdesk 1.x; older Helpdesk has only the status names.
+    open_filter = (
+        {"status_category": "Open"}
+        if frappe.get_meta("HD Ticket").has_field("status_category")
+        else {"status": ["not in", ["Resolved", "Closed"]]}
+    )
+    now = now_datetime()
+    cutoff = add_to_date(now, hours=TICKET_SLA_WINDOW_HOURS)
+    rows = frappe.get_list(
+        "HD Ticket",
+        filters={**open_filter, "_assign": ["like", f'%"{user}"%']},
+        or_filters=[["resolution_by", "<=", cutoff], ["response_by", "<=", cutoff]],
+        fields=["resolution_by", "response_by", "first_responded_on"],
+        limit_page_length=0,
+        user=user,
+    )
+
+    def due_at(row: dict):
+        # A first response already given no longer counts; only its resolution deadline does.
+        times = [row.resolution_by]
+        if not row.first_responded_on:
+            times.append(row.response_by)
+        return min((get_datetime(t) for t in times if t), default=None)
+
+    deadlines = [at for at in (due_at(row) for row in rows) if at and at <= cutoff]
+    count = len(deadlines)
+    if not count:
+        return None
+    late = sum(1 for at in deadlines if at < now)
+    hours = TICKET_SLA_WINDOW_HOURS
+    if late == count:
+        detail = _("All of them are past their SLA")
+    elif late:
+        detail = _("{0} past their SLA, the rest due within {1} hours").format(late, hours)
+    else:
+        detail = _("Due within {0} hours").format(hours)
+    return SignalResult(
+        count=count,
+        title=(
+            _("ticket of yours near or past its SLA")
+            if count == 1
+            else _("tickets of yours near or past their SLA")
+        ),
+        detail=detail,
+        ask=_(
+            "Show the open helpdesk tickets assigned to me that are past their SLA or due within {0} hours"
+        ).format(hours),
+        action=_("Answer them"),
+        source=_("HD Ticket"),
+    )
+
+
+def _failed_emails(user: str, company: str | None) -> SignalResult | None:
+    since = add_days(now_datetime(), -FAILED_EMAIL_DAYS)
+    count = count_visible("Email Queue", {"status": "Error", "creation": [">", since]}, user)
+    return SignalResult(
+        count=count,
+        title=_("email that failed to send") if count == 1 else _("emails that failed to send"),
+        detail=_("Outgoing emails in the last {0} days that ended in an error").format(FAILED_EMAIL_DAYS),
+        ask=_("Which emails failed to send in the last {0} days, and why?").format(FAILED_EMAIL_DAYS),
+        action=_("See what failed"),
+        source=_("Email Queue"),
+    )
+
+
+def _failed_scheduled_jobs(user: str, company: str | None) -> SignalResult | None:
+    since = add_to_date(now_datetime(), hours=-FAILED_JOB_HOURS)
+    jobs = frappe.get_list(
+        "Scheduled Job Log",
+        filters={"status": "Failed", "creation": [">", since]},
+        pluck="scheduled_job_type",
+        group_by="scheduled_job_type",
+        order_by="",
+        limit_page_length=0,
+        user=user,
+    )
+    count = len(jobs)
+    return SignalResult(
+        count=count,
+        title=_("scheduled job failing") if count == 1 else _("scheduled jobs failing"),
+        detail=_("Background jobs that failed in the last {0} hours").format(FAILED_JOB_HOURS),
+        ask=_("Which scheduled jobs failed in the last {0} hours, and why?").format(FAILED_JOB_HOURS),
+        action=_("See what failed"),
+        source=_("Scheduled Job Log"),
     )
 
 
@@ -816,5 +1003,59 @@ CATALOGUE: list[Signal] = [
         requires_doctypes=("Expense Claim",),
         requires_apps=("hrms",),
         compute=_expense_claims_to_approve,
+    ),
+    Signal(
+        id="mentions",
+        label=_lt("Unread mentions"),
+        lenses=(),
+        tone="warning",
+        requires_doctypes=("Notification Log",),
+        requires_apps=(),
+        compute=_unread_mentions,
+    ),
+    Signal(
+        id="stale_drafts",
+        label=_lt("Drafts never submitted"),
+        lenses=(),
+        tone="neutral",
+        requires_doctypes=(),
+        requires_apps=(),
+        compute=_stale_drafts,
+    ),
+    Signal(
+        id="delivered_not_billed",
+        label=_lt("Delivered but not billed"),
+        lenses=("accounts", "sales"),
+        tone="warning",
+        requires_doctypes=("Delivery Note",),
+        requires_apps=(),
+        compute=_delivered_not_billed,
+    ),
+    Signal(
+        id="ticket_sla",
+        label=_lt("Tickets near or past their SLA"),
+        lenses=("support",),
+        tone="danger",
+        requires_doctypes=("HD Ticket",),
+        requires_apps=("helpdesk",),
+        compute=_ticket_sla_due,
+    ),
+    Signal(
+        id="failed_emails",
+        label=_lt("Emails that failed to send"),
+        lenses=(),
+        tone="danger",
+        requires_doctypes=("Email Queue",),
+        requires_apps=(),
+        compute=_failed_emails,
+    ),
+    Signal(
+        id="failed_scheduled_jobs",
+        label=_lt("Failing scheduled jobs"),
+        lenses=(),
+        tone="warning",
+        requires_doctypes=("Scheduled Job Log",),
+        requires_apps=(),
+        compute=_failed_scheduled_jobs,
     ),
 ]

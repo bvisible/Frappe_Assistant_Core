@@ -8,7 +8,9 @@
 import { ref, watch } from "vue";
 import { generateBlockId, findActiveMessage } from "./utils";
 import { INTERNAL_TOOLS } from "@/utils/internalTools";
-import { isCustomisationRisk } from "@/utils/toolNames";
+import { canTrust } from "@/utils/toolNames";
+import { mergeChanges, usableChanges } from "./changes";
+import { SUGGESTED_REPLIES_BLOCK, suggestedReplies } from "./suggestedReplies";
 
 export { INTERNAL_TOOLS };
 
@@ -131,6 +133,30 @@ export function createBlockHandlers({
 		});
 	}
 
+	// Records the turn created without asking; the list offers Undo once the turn ends.
+	function handleChangesMadeEvent(data) {
+		const changes = usableChanges(data?.changes);
+		if (!changes.length) return;
+		const msg = findMessageById(data.message_id) || getOrCreateStreamingMessage();
+		if (!msg.blocks) msg.blocks = [];
+		mergeChanges(msg.blocks, changes);
+	}
+
+	// The short answers a reply offered (#35327), shown as buttons under it while it is the latest.
+	function handleSuggestedReplies(data) {
+		const replies = suggestedReplies(data?.replies);
+		if (!replies.length) return;
+		const msg = findMessageById(data.message_id) || getOrCreateStreamingMessage();
+		if (!msg.blocks) msg.blocks = [];
+		msg.blocks = msg.blocks.filter((b) => b.type !== SUGGESTED_REPLIES_BLOCK);
+		msg.blocks.push({ type: SUGGESTED_REPLIES_BLOCK, id: generateBlockId(SUGGESTED_REPLIES_BLOCK), replies });
+	}
+
+	function findMessageById(messageId) {
+		if (!messageId) return null;
+		return messages.value.findLast((m) => m.role === "assistant" && m.message_id === messageId) || null;
+	}
+
 	function handleModelSelected(data) {
 		// The wire event is `model_selected`; there is no `model_fallback`.
 		// The live receipt is `incomplete: true` — stream_complete supersedes
@@ -143,12 +169,25 @@ export function createBlockHandlers({
 		}
 	}
 
-	// Only task_model_changed has a client-side line today; other codes reach the receipt.
+	// task_model_changed and turn_budget_reached have a client-side line; other codes reach the receipt.
 	function handleRoutingNotice(data) {
-		if (data?.code !== "task_model_changed") return;
+		if (data?.code !== "task_model_changed" && data?.code !== "turn_budget_reached") return;
+		const lastMsg = findActiveMessage(messages.value);
+		if (!lastMsg || lastMsg.role !== "assistant") return;
+		if (data.code === "turn_budget_reached") {
+			lastMsg.budgetReached = true;
+			lastMsg.budgetStopReason = data.stop_reason || null;
+		} else {
+			lastMsg.taskModelChange = { reason: data.reason || null, from: data.from, to: data.to };
+		}
+	}
+
+	// AR refused the stream because it is busy and FAC is waiting to retry it. The flag
+	// lives on the bubble so the processing indicator can say so; stream_start clears it.
+	function handleStreamStatus(data) {
 		const lastMsg = findActiveMessage(messages.value);
 		if (lastMsg && lastMsg.role === "assistant") {
-			lastMsg.taskModelChange = { reason: data.reason || null, from: data.from, to: data.to };
+			lastMsg.busyRetrying = data?.status === "busy_retrying";
 		}
 	}
 
@@ -214,6 +253,15 @@ export function createBlockHandlers({
 			startTime: new Date().toISOString(),
 			endTime: null,
 		});
+	}
+
+	// The calls a script made, sent when the script ends and ahead of its result.
+	function handleToolCallSteps(data) {
+		const lastMsg = findActiveMessage(messages.value);
+		const block = lastMsg?.blocks?.find((b) => b.type === "tool_call" && b.id === data.tool_id);
+		if (!block || !Array.isArray(data.steps)) return;
+		block.steps = data.steps;
+		if (Number.isInteger(data.calls)) block.calls = data.calls;
 	}
 
 	function handleToolCallResult(data) {
@@ -417,7 +465,7 @@ export function createBlockHandlers({
 					sibling.type === "interaction" &&
 					sibling.status === "pending" &&
 					!sibling.decision &&
-					!isCustomisationRisk(sibling) &&
+					canTrust(sibling) &&
 					sibling.tool_name &&
 					sibling.tool_name === block.tool_name
 				) {
@@ -560,12 +608,16 @@ export function createBlockHandlers({
 		handlePlanEvent,
 		handleTaskActivity,
 		handleWorkflowCreatedEvent,
+		handleChangesMadeEvent,
+		handleSuggestedReplies,
 		handleModelSelected,
 		handleRoutingNotice,
+		handleStreamStatus,
 		handleThinkingEvent,
 		completeThinkingBlock,
 		handleToolCallStart,
 		handleToolCallResult,
+		handleToolCallSteps,
 		handleToolCancelled,
 		handleApprovalRequired,
 		markInterruptExpired,

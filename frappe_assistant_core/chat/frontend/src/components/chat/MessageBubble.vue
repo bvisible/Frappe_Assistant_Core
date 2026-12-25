@@ -37,11 +37,16 @@
 				:message-index="messageIndex"
 				:is-streaming="isStreaming"
 				:is-resuming="isResuming"
+				:busy-retrying="!!message.busyRetrying"
+				:message-id="message.message_id || null"
 				@toggle-block="(msgIdx, blockId) => $emit('toggleBlock', msgIdx, blockId)"
 				@approve="(blockId, responses) => $emit('approve', blockId, responses)"
 				@reject="(blockId, responses) => $emit('reject', blockId, responses)"
 				@preview-document="(doc) => $emit('previewDocument', doc)"
 			/>
+
+			<!-- Transient turn status, e.g. a re-send while the server restarts -->
+			<div v-if="message.statusNote" class="status-note" role="status">{{ message.statusNote }}</div>
 
 			<!-- Queued indicator (compose-while-streaming) -->
 			<span v-if="message.queued" class="queued-chip">
@@ -72,6 +77,19 @@
 				</button>
 			</div>
 
+			<!-- Retry: the latest turn ended in an error or an interruption -->
+			<ReportFailedTurn v-if="canRetry" :last-error="message.lastError" @retry="$emit('retry')" />
+
+			<!-- Answers the latest reply offered; a tap sends one as the user's message (#35327) -->
+			<SuggestedReplies v-if="suggested.length" :replies="suggested" @pick="(text) => $emit('suggest', text)" />
+
+			<TurnCreditNotices
+				:message="message"
+				:is-latest="isLatest"
+				@send-anyway="(msg) => $emit('send-anyway', msg)"
+				@continue-turn="$emit('continue-turn')"
+			/>
+
 			<!-- Message Actions (only for assistant) -->
 			<div v-if="!isUser" class="message-actions">
 				<button @click="copyMessage" class="action-btn" title="Copy message" aria-label="Copy message">
@@ -92,8 +110,8 @@
 							d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-4-7 4V5z" />
 					</svg>
 				</button>
+				<AnswerRating v-if="canRateAnswer(message, userStore.capabilities)" :message-id="message.message_id" />
 			</div>
-
 			<MessageFooter :message="message" :is-user="isUser" />
 		</div>
 	</div>
@@ -104,9 +122,15 @@ import { computed, ref, onMounted } from "vue";
 import { useUserStore } from "@/stores/userStore";
 import MessageBlockRenderer from "./MessageBlockRenderer.vue";
 import MessageFooter from "./MessageFooter.vue";
+import AnswerRating from "./feedback/AnswerRating.vue";
+import ReportFailedTurn from "./feedback/ReportFailedTurn.vue";
+import TurnCreditNotices from "./TurnCreditNotices.vue";
+import SuggestedReplies from "./SuggestedReplies.vue";
+import { repliesToShow } from "@/stores/chat/suggestedReplies";
 import FacoRobot from "@/components/common/FacoRobot.vue";
 import { ensureHljs } from "@/utils/markdown.js";
-import { turnLabel, userInitial as deriveInitial } from "./turns.js";
+import { __ } from "@/utils/i18n";
+import { canRateAnswer, turnLabel, userInitial as deriveInitial } from "./turns.js";
 
 const props = defineProps({
 	message: {
@@ -130,11 +154,32 @@ const props = defineProps({
 		type: Boolean,
 		default: false,
 	},
+	// The latest turn errored and can be run again (retryTarget).
+	canRetry: {
+		type: Boolean,
+		default: false,
+	},
 });
 
-defineEmits(["toggleBlock", "approve", "reject", "previewDocument", "continue", "pin", "unqueue"]);
+defineEmits([
+	"toggleBlock",
+	"approve",
+	"reject",
+	"previewDocument",
+	"continue",
+	"retry",
+	"pin",
+	"unqueue",
+	"send-anyway",
+	"continue-turn",
+	"suggest",
+]);
 
 const userStore = useUserStore();
+
+const suggested = computed(() =>
+	repliesToShow(props.message, { isLatest: props.isLatest, isStreaming: props.isStreaming }),
+);
 
 // Bump on hljs load so renderBlocks re-renders with syntax highlighting
 // once the chunk arrives.
@@ -172,6 +217,12 @@ function copyMessage() {
 </script>
 
 <style scoped>
+.status-note {
+	font-size: 13px;
+	color: var(--ql-text-muted);
+	margin-top: 4px;
+}
+
 .ql-turn {
 	display: flex;
 	align-items: flex-start;

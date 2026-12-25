@@ -13,6 +13,7 @@
 
 import { baseCall, getCall } from "./_core";
 
+import { approvalMode } from "./domains/approvalMode";
 import { analytics } from "./domains/analytics";
 import { billing } from "./domains/billing";
 import { capabilities } from "./domains/capabilities";
@@ -34,6 +35,8 @@ import { routingPreferences } from "./domains/routingPreferences";
 import { sharedKnowledge } from "./domains/sharedKnowledge";
 import { suggestions } from "./domains/suggestions";
 import { home } from "./domains/home";
+import { imports } from "./domains/imports";
+import { feedback } from "./domains/feedback";
 import { support } from "./domains/support";
 import { templates } from "./domains/templates";
 import { tools } from "./domains/tools";
@@ -42,6 +45,7 @@ import { users } from "./domains/users";
 import { workflows } from "./domains/workflows";
 
 export const api = {
+	approvalMode,
 	// Low-level escape hatches for callers that need to hit an arbitrary
 	// whitelisted endpoint without going through a domain helper.
 	call: baseCall,
@@ -63,6 +67,8 @@ export const api = {
 	registration,
 	suggestions,
 	home,
+	imports,
+	feedback,
 	support,
 	templates,
 	models,

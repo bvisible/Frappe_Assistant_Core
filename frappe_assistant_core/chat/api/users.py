@@ -5,14 +5,46 @@
 """Admin user management -- listing, adding, suspending, and deregistering AR users."""
 
 import frappe
+from assistant_runtime_sdk import ARAPIError
 from frappe import _
 
-from ._helpers import _not_registered_error, _require_system_manager, _safe_error
+from ._helpers import (
+    _not_registered_error,
+    _require_system_manager,
+    _safe_error,
+    _user_message_for_ar_error,
+)
 from .auth import _ar_user_id
+from .settings.access import has_seat
+
+INVITE_QUESTION_COUNT = 3
+
+
+def invite_questions(user_id: str) -> list[dict]:
+    """Three starter questions for the invited user's area, each with a link that opens FAC Chat with
+    the question already typed (``/copilot/chat?prompt=``; it fills the box and never sends).
+
+    The same starters Home shows for the user's roles, so the invite and the first visit agree.
+    """
+    from urllib.parse import quote
+
+    from .prompts import _role_bucket_prompts
+
+    prompts = _role_bucket_prompts(frappe.get_roles(user_id))[:INVITE_QUESTION_COUNT]
+    return [
+        {
+            "question": str(p["description"]),
+            "url": frappe.utils.get_url(f"/copilot/chat?prompt={quote(str(p['description']))}"),
+        }
+        for p in prompts
+    ]
 
 
 def _notify_invited_user(user_id: str, user_role: str | None, invited_by: str, *, is_resend: bool = False):
-    """Send a Desk (bell) notification to a freshly-invited user.
+    """Send a Desk (bell) notification and email to a freshly-invited user.
+
+    It says who gave them FAC Chat and offers three ready questions for their area. The bell
+    opens FAC Chat with the first one typed in; the email links all three.
 
     Fail-safe: a notification problem must never fail the invite, which has
     already succeeded on the AR backend. If the email has no enabled User on
@@ -23,21 +55,24 @@ def _notify_invited_user(user_id: str, user_role: str | None, invited_by: str, *
             enqueue_create_notification,
         )
 
+        esc = frappe.utils.escape_html
         # Map the wire-role "User" to the human-facing "Member" label used
         # throughout the UI; pass any other role through unchanged.
         role_label = "Member" if (user_role or "User") in ("User", "Member") else user_role
-        spa_url = frappe.utils.get_url("/copilot")
         inviter_name = frappe.utils.get_fullname(invited_by) or invited_by
+        questions = invite_questions(user_id)
 
         if is_resend:
-            subject = _("Reminder: you've been invited to the assistant team")
+            subject = _("Reminder: {0} gave you FAC Chat").format(esc(inviter_name))
         else:
-            subject = _("You've been invited to the assistant team")
+            subject = _("{0} gave you FAC Chat").format(esc(inviter_name))
 
-        body = _(
-            "{0} invited you to the assistant workspace as {1}. "
-            "Open the assistant and start chatting to join."
-        ).format(inviter_name, role_label)
+        intro = _(
+            "{0} added you to FAC Chat as {1}. It answers questions about your ERPNext data in plain words. "
+            "Pick a question to start; it opens with the question already typed in."
+        ).format(esc(inviter_name), esc(role_label))
+        items = "".join(f'<li><a href="{esc(q["url"])}">{esc(q["question"])}</a></li>' for q in questions)
+        body = f"<p>{intro}</p><ul>{items}</ul>" if items else f"<p>{intro}</p>"
 
         enqueue_create_notification(
             user_id,
@@ -46,7 +81,7 @@ def _notify_invited_user(user_id: str, user_role: str | None, invited_by: str, *
                 "subject": subject,
                 "email_content": body,
                 "from_user": invited_by,
-                "link": spa_url,
+                "link": questions[0]["url"] if questions else frappe.utils.get_url("/copilot"),
             },
         )
     except Exception:
@@ -418,23 +453,49 @@ def get_my_credit_status():
     Get credit usage status for the current user.
 
     Available to ALL users (not admin-only). Returns the calling user's
-    credit limit and usage within the team pool.
+    credit limit and usage within the team pool. Served from a 45 s cache; when AR cannot
+    answer, the last known figure comes back with ``stale: True``, or ``unavailable: True``
+    when there is none. Makes at most one AR call, behind the AR breaker.
+
+    ``{"no_seat": True}`` comes back, with no AR call, for a user who has no Active seat, which
+    includes a site that is not registered (no member status exists there). An AR 404 from the
+    credit-status call, including tenant validation refusing the request, reads the same way.
 
     Returns:
             dict: {"monthly_credit_limit": ..., "credits_used_this_month": ..., ...}
     """
-    try:
-        from frappe_assistant_core.chat.fac_cloud_client import get_fac_cloud_client
+    from frappe_assistant_core.chat import ar_breaker, credit_status_cache
+    from frappe_assistant_core.chat.fac_cloud_client import SHORT_CALL_TIMEOUT, get_fac_cloud_client
 
-        client = get_fac_cloud_client()
+    user = frappe.session.user
+    entry = credit_status_cache.get(user)
+    if entry and credit_status_cache.is_fresh(entry):
+        return entry["value"]
+
+    def _fallback():
+        return {**entry["value"], "stale": True} if entry else {"unavailable": True}
+
+    if has_seat(user) is False:
+        return {"no_seat": True}
+
+    try:
+        client = get_fac_cloud_client(timeout=SHORT_CALL_TIMEOUT)
         if not client:
             return {"error": _not_registered_error()}
 
-        return client.get_my_credit_status(_ar_user_id(frappe.session.user))
-
+        status = ar_breaker.call(lambda: client.get_my_credit_status(_ar_user_id(user)))
+    except ar_breaker.BreakerOpen:
+        return _fallback()
     except Exception as e:
+        if ar_breaker.is_transport_failure(e):
+            return _fallback()
+        if isinstance(e, ARAPIError) and e.status_code == 404:
+            return {"no_seat": True}
         frappe.log_error(title="FACO User Management Error", message=f"Error getting credit status: {e!s}")
-        return {"error": _safe_error(e, "FACO User Management Error")}
+        return {**entry["value"], "stale": True} if entry else {"error": _user_message_for_ar_error(e)}
+
+    credit_status_cache.put(user, status)
+    return status
 
 
 @frappe.whitelist(methods=["POST"])

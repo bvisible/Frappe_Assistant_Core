@@ -1,62 +1,11 @@
 <template>
 	<div class="timeline-row" :class="`timeline-${status}`">
 		<button class="timeline-line" @click="expanded = !expanded" :aria-expanded="expanded">
-			<span class="timeline-chip" :class="`chip-${status}`">
-				<svg
-					v-if="status === 'running'"
-					class="chip-spinner"
-					viewBox="0 0 24 24"
-					fill="none"
-				>
-					<circle
-						cx="12"
-						cy="12"
-						r="10"
-						stroke="currentColor"
-						stroke-width="3"
-						opacity="0.25"
-					/>
-					<path
-						d="M12 2a10 10 0 0 1 10 10"
-						stroke="currentColor"
-						stroke-width="3"
-						stroke-linecap="round"
-					/>
-				</svg>
-				<svg
-					v-else-if="status === 'error'"
-					viewBox="0 0 24 24"
-					fill="none"
-					stroke="currentColor"
-				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="3"
-						d="M6 18L18 6M6 6l12 12"
-					/>
-				</svg>
-				<svg
-					v-else-if="status === 'stopped'"
-					viewBox="0 0 24 24"
-					fill="none"
-					stroke="currentColor"
-				>
-					<circle cx="12" cy="12" r="8" stroke-width="3" />
-					<path stroke-linecap="round" stroke-width="3" d="M7 17L17 7" />
-				</svg>
-				<svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor">
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						stroke-width="3"
-						d="M5 13l4 4L19 7"
-					/>
-				</svg>
-			</span>
+			<StatusChip :status="status" />
 			<span class="timeline-label"
 				>{{ row.labelPrefix }}<strong v-if="row.hasTarget">{{ row.target }}</strong></span
 			>
+			<span v-if="meta" class="timeline-meta">{{ meta }}</span>
 			<svg
 				class="timeline-chevron"
 				:class="{ 'chevron-open': expanded }"
@@ -72,19 +21,15 @@
 				/>
 			</svg>
 		</button>
-		<p v-if="row.reason" class="timeline-reason">{{ row.reason }}</p>
+		<!-- <div>, not <p>: a paragraph inside an assistant turn takes the message's body size. -->
+		<div v-if="row.reason" class="timeline-reason">{{ row.reason }}</div>
 		<a v-if="row.appliesTo" class="timeline-open" :href="row.appliesTo.url" target="_blank" rel="noopener">{{
 			__("Open a new {0}", [row.appliesTo.doctype])
 		}}</a>
 		<div v-if="expanded" class="timeline-drawer">
 			<!-- The row above already names the action and its status, so the
-			     drawer carries only the payload — its own header would repeat
-			     that line with an inert chevron beside it. -->
-			<ToolCallBlock
-				:block="{ ...row.block, isExpanded: true }"
-				:show-header="false"
-				@toggle="() => {}"
-			/>
+			     drawer carries only the payload. -->
+			<ToolDetails :block="row.block" />
 		</div>
 	</div>
 </template>
@@ -92,7 +37,9 @@
 <script setup>
 import { computed, ref } from "vue";
 import { __ } from "@/utils/i18n";
-import ToolCallBlock from "../ToolCallBlock.vue";
+import ToolDetails from "../toolblock/ToolDetails.vue";
+import { stepMeta } from "../toolblock/toolView";
+import StatusChip from "./StatusChip.vue";
 
 const props = defineProps({
 	row: { type: Object, required: true },
@@ -106,6 +53,9 @@ const status = computed(() =>
 );
 
 const expanded = ref(false);
+
+// How much came back and how long it took, once the call has finished well.
+const meta = computed(() => (status.value === "success" ? stepMeta(props.row.block) : ""));
 </script>
 
 <style scoped>
@@ -127,57 +77,6 @@ const expanded = ref(false);
 	color: var(--ql-text-secondary);
 }
 
-.timeline-chip {
-	flex-shrink: 0;
-	width: 14px;
-	height: 14px;
-	border-radius: 50%;
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	background: color-mix(in srgb, var(--ql-accent) 14%, transparent);
-	color: var(--ql-accent);
-}
-
-.timeline-chip svg {
-	width: 9px;
-	height: 9px;
-}
-
-.chip-running {
-	background: color-mix(in srgb, var(--ql-warning) 16%, transparent);
-	color: var(--ql-warning);
-}
-
-.chip-stopped {
-	background: color-mix(in srgb, var(--ql-text-muted) 16%, transparent);
-	color: var(--ql-text-muted);
-}
-
-.chip-error {
-	background: color-mix(in srgb, var(--ql-danger) 16%, transparent);
-	color: var(--ql-danger);
-}
-
-.chip-spinner {
-	animation: timeline-spin 1s linear infinite;
-}
-
-@keyframes timeline-spin {
-	from {
-		transform: rotate(0deg);
-	}
-	to {
-		transform: rotate(360deg);
-	}
-}
-
-@media (prefers-reduced-motion: reduce) {
-	.chip-spinner {
-		animation: none;
-	}
-}
-
 .timeline-label {
 	flex: 1;
 	line-height: 1.35;
@@ -189,6 +88,13 @@ const expanded = ref(false);
 	color: var(--ql-text);
 }
 
+.timeline-meta {
+	flex-shrink: 0;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	color: var(--ql-text-muted);
+}
 .timeline-open {
 	display: inline-block;
 	margin: 2px 0 0 21px;

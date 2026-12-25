@@ -26,6 +26,8 @@ from typing import Any, Dict
 import frappe
 from frappe import _
 
+from frappe_assistant_core.assistant_core.doctype.fac_skill.fac_skill import FROM_APP_MANIFEST_FLAG
+
 
 def after_migrate():
     """
@@ -137,6 +139,10 @@ def after_install():
 
     # Install skills from other apps
     _install_app_skills()
+
+    # Offer the migration plugin on a fresh install, as the v3_2 patch does on an upgraded site;
+    # before the sync, which would otherwise seed its row switched off
+    _enable_migration_plugin()
 
     # Sync plugin configurations from discovered plugins
     _sync_plugin_configurations()
@@ -603,6 +609,7 @@ def _install_system_skills():
 
                 if needs_update:
                     doc.flags.ignore_permissions = True
+                    doc.flags[FROM_APP_MANIFEST_FLAG] = True
                     doc.save()
                     updated_count += 1
                     frappe.logger("migration_hooks").debug(f"Updated system skill: {skill_id}")
@@ -624,6 +631,7 @@ def _install_system_skills():
                 doc.requires_app = skill_data.get("requires_app")
 
                 doc.flags.ignore_permissions = True
+                doc.flags[FROM_APP_MANIFEST_FLAG] = True
                 doc.insert()
                 created_count += 1
                 frappe.logger("migration_hooks").debug(f"Created system skill: {skill_id}")
@@ -788,6 +796,7 @@ def _install_app_skills():
 
                     if needs_update:
                         doc.flags.ignore_permissions = True
+                        doc.flags[FROM_APP_MANIFEST_FLAG] = True
                         doc.save()
                         total_updated += 1
                 else:
@@ -808,6 +817,7 @@ def _install_app_skills():
                     doc.requires_app = skill_data.get("requires_app")
 
                     doc.flags.ignore_permissions = True
+                    doc.flags[FROM_APP_MANIFEST_FLAG] = True
                     doc.insert()
                     total_created += 1
 
@@ -820,6 +830,15 @@ def _install_app_skills():
 
     except Exception as e:
         frappe.logger("migration_hooks").error(f"Failed to install app skills: {str(e)}")
+
+
+def _enable_migration_plugin():
+    try:
+        from frappe_assistant_core.patches.v3_2.move_migration_tools_to_their_plugin import enable_plugin
+
+        enable_plugin()
+    except Exception as e:
+        frappe.logger("migration_hooks").error(f"Failed to enable the migration plugin: {str(e)}")
 
 
 def _sync_plugin_configurations():
@@ -835,29 +854,20 @@ def _sync_plugin_configurations():
     """
     try:
         # Check if FAC Plugin Configuration table exists
-        if not frappe.db.table_exists("tabFAC Plugin Configuration"):
+        if not frappe.db.table_exists("FAC Plugin Configuration"):
             frappe.logger("migration_hooks").info(
                 "FAC Plugin Configuration table not yet created, skipping plugin sync"
             )
             return
 
-        from frappe_assistant_core.utils.plugin_manager import PluginDiscovery
+        from frappe_assistant_core.utils.plugin_manager import PluginDiscovery, read_legacy_enabled_plugins
 
         discovery = PluginDiscovery()
         discovered_plugins = discovery.discover_plugins()
         discovered_plugin_names = set(discovered_plugins.keys())
 
-        # Load existing enabled state from legacy JSON (for migration)
-        legacy_enabled = set()
-        try:
-            settings = frappe.get_single("Assistant Core Settings")
-            enabled_list = getattr(settings, "enabled_plugins_list", None)
-            if enabled_list:
-                import json
-
-                legacy_enabled = set(json.loads(enabled_list))
-        except Exception:
-            pass
+        # An empty or unreadable list means core only, as the plugin manager reads it
+        legacy_enabled = read_legacy_enabled_plugins()
 
         created_count = 0
         skipped_count = 0
@@ -869,9 +879,7 @@ def _sync_plugin_configurations():
                 skipped_count += 1
                 continue
 
-            # Determine if plugin should be enabled
-            # Use legacy JSON state if available, otherwise default to enabled
-            is_enabled = 1 if plugin_name in legacy_enabled or not legacy_enabled else 0
+            is_enabled = 1 if plugin_name in legacy_enabled else 0
 
             # Create configuration
             config = frappe.new_doc("FAC Plugin Configuration")

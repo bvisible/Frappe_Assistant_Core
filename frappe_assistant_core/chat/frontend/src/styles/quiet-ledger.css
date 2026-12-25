@@ -38,6 +38,20 @@
   --ql-warning: #B8791A;
   --ql-danger: #B4453A;
 
+  /* ---- Code on a light surface (tool blocks) ---- */
+  --ql-code-keyword: #8A3F7A;
+  --ql-code-string: #2F6F3E;
+  --ql-code-number: #9A5B13;
+  --ql-code-title: #1F5FA8;
+
+  /* ---- Your FAC: one colour per power, in AR's order ---- */
+  --ql-power-1: #0F6E5C;
+  --ql-power-2: #3566B0;
+  --ql-power-3: #7357C2;
+  --ql-power-4: #BF4F78;
+  --ql-power-5: #C4662B;
+  --ql-power-6: #1F8AA3;
+
   /* ---- Spacing scale (4px base) ---- */
   --ql-space-1: 4px;
   --ql-space-2: 8px;
@@ -117,6 +131,18 @@
   --ql-warning: #D6A14A;
   --ql-danger: #D66A5E;
 
+  --ql-code-keyword: #D09CC4;
+  --ql-code-string: #9CCB8A;
+  --ql-code-number: #E0B36A;
+  --ql-code-title: #8AB8EC;
+
+  --ql-power-1: #2DAA8F;
+  --ql-power-2: #6E9BE6;
+  --ql-power-3: #A08BEA;
+  --ql-power-4: #E07CA2;
+  --ql-power-5: #E3925A;
+  --ql-power-6: #4FB8CF;
+
   /* data-viz brightened for dark ground */
   --ql-viz-1: #2DAA8F;
   --ql-viz-2: #4FB585;
@@ -155,6 +181,18 @@
   --ql-success: #0E5C39;
   --ql-warning: #8A5A0F;
   --ql-danger: #8A2A22;
+
+  --ql-code-keyword: #6B1F5E;
+  --ql-code-string: #1E5A2C;
+  --ql-code-number: #7A4208;
+  --ql-code-title: #12468A;
+
+  --ql-power-1: #0B5A4B;
+  --ql-power-2: #1F4E94;
+  --ql-power-3: #553A9E;
+  --ql-power-4: #962F58;
+  --ql-power-5: #8F4712;
+  --ql-power-6: #10647A;
 }
 
 /* ============================================================================

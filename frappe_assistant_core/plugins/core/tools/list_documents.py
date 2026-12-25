@@ -20,6 +20,7 @@ Lists and searches Frappe documents with filtering capabilities.
 """
 
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 import frappe
@@ -27,6 +28,7 @@ from frappe import _
 from frappe.model import no_value_fields, table_fields
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.utils.untrusted_output import document_fields, fence_document, fence_fields
 
 # Operators Frappe accepts as the first element of a list-style filter value.
 # Anything else in that position means the list is a set of values, not [op, value].
@@ -447,11 +449,13 @@ def aggregate_query_fields(specs: List[Dict[str, str]], group_by: Optional[str],
     return fields
 
 
-def number(value: Any) -> Any:
-    """Decimal/None from the database as a JSON number (None stays None: MIN/MAX of nothing)."""
-    if value is None or isinstance(value, (int, float)):
-        return value
-    return float(value)
+def aggregate_value(value: Any) -> Any:
+    """A database aggregate as a JSON value.
+
+    SUM and AVG arrive as Decimal and become numbers. MIN or MAX of a date or text field is what
+    the database returned, as it is in a listed row. None stays None: MIN/MAX of nothing.
+    """
+    return float(value) if isinstance(value, Decimal) else value
 
 
 def run_grouped_query(
@@ -486,6 +490,38 @@ def run_grouped_query(
     return frappe.get_list(doctype, fields=aggregate_query_fields(specs, group_by, v16_form), **query)
 
 
+#: What a successful call returns. Loose on purpose: see BaseTool.outputSchema.
+OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "data": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "The records, one object per record holding the requested fields. Absent with group_by or aggregate.",
+        },
+        "total_count": {
+            "type": ["integer", "null"],
+            "description": "Records matching the filters, before limit and offset.",
+        },
+        "has_more": {"type": "boolean"},
+        "next_offset": {
+            "type": "integer",
+            "description": "Pass as offset for the next page. Present when has_more is true.",
+        },
+        "rows": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "With group_by or aggregate: one object per group, holding group_value and one key per aggregate named function_field, e.g. sum_grand_total. Without group_by, a single object of totals.",
+        },
+        "unresolved_filters": {
+            "type": "object",
+            "description": "Present when a Link filter value matched no record: suggestions for it.",
+        },
+    },
+}
+
+
 class DocumentList(BaseTool):
     """
     Tool for listing and searching Frappe documents.
@@ -500,6 +536,7 @@ class DocumentList(BaseTool):
     def __init__(self):
         super().__init__()
         self.name = "list_documents"
+        self.outputSchema = OUTPUT_SCHEMA
         self.description = "Search and list Frappe documents with optional filtering. Use this when users want to find records, get lists of documents, or search for data. For business totals (sales, receivables, stock) try report_list(query=...) first and come here with group_by only when no report fits; cite the DocType and filters you used in the answer. For submittable DocTypes (invoices, orders, entries) only submitted documents are returned unless you pass docstatus explicitly. If a query returns nothing because a Link filter value matches no record, the response carries unresolved_filters with ranked suggestions — check it before reporting that no data exists. When has_more is true the response carries next_offset; pass it as offset to read the next page. For totals by group (sum, count, avg, min, max) pass group_by and aggregate — exact figures computed by the database over records the user may read; never add up listed rows yourself. To rank groups (top customers by sales) pass order_by as an aggregate alias, e.g. 'sum_grand_total desc'. Grouping by a Date field groups by exact day, not by month or year."
         self.requires_permission = None  # Permission checked dynamically per DocType
 
@@ -671,7 +708,8 @@ class DocumentList(BaseTool):
             filtered_documents = []
             for doc in documents:
                 filtered_doc = filter_sensitive_fields(doc, doctype, user_role)
-                filtered_documents.append(filtered_doc)
+                # what a user's file said, kept on the record, reaches the model fenced (#34406)
+                filtered_documents.append(fence_document(doctype, filtered_doc))
 
             # Get permission-aware total count for pagination info.
             # Frappe v16 rejects SQL functions passed as strings in `fields`, so try the
@@ -800,11 +838,22 @@ class DocumentList(BaseTool):
             return {"success": False, "error": str(e), "doctype": doctype}
 
         has_more = len(raw_rows) > limit
+        # What a row quotes from the user's file: a group value, or the min or max of such a field,
+        # which is one of its values (#34406).
+        file_fields = document_fields(doctype)
+        from_file = [GROUP_VALUE_KEY] if group_by in file_fields else []
+        from_file += [
+            spec["alias"]
+            for spec in specs
+            if spec["function"] in ("min", "max") and spec["field"] in file_fields
+        ]
         rows = []
         for raw in raw_rows[:limit]:
             row = {GROUP_VALUE_KEY: raw.get(group_by)} if group_by else {}
             for spec in specs:
-                row[spec["alias"]] = number(raw.get(spec["alias"]))
+                row[spec["alias"]] = aggregate_value(raw.get(spec["alias"]))
+            if from_file:
+                row = fence_fields(row, from_file)
             rows.append(row)
 
         result = {

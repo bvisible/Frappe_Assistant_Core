@@ -27,6 +27,9 @@ jobs:
       app: frappe_assistant_core
       # The suite asserts against Customer, Sales Invoice, Quotation…: the hub runs ERPNext and so does the bench.
       install_apps: "erpnext"
+      # Since 3.4 the data-migration tests post opening entries on a real company: upstream allows its own suite 90
+      # minutes on Frappe 15, where it passes 60. The default here is 45.
+      tests_timeout_minutes: 150
       test_args: ${{ inputs.test_args || '' }}
     # inherit: CI_REPORT_SECRET (deps are public forks: no read token needed)
     secrets: inherit

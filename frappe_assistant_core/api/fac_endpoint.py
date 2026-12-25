@@ -26,7 +26,9 @@ from typing import Optional
 import frappe
 from frappe import _
 
+from frappe_assistant_core.mcp import tasks
 from frappe_assistant_core.mcp.server import MCPServer
+from frappe_assistant_core.utils.mcp_caller import forget_fac_cloud_caller
 
 
 def _get_mcp_server_name():
@@ -62,8 +64,9 @@ def _is_desk_user(user: str) -> bool:
     return frappe.db.get_value("User", user, "user_type") == "System User"
 
 
-# Only these JSON-RPC methods touch a tool, so only they need the registry built.
-_REGISTRY_METHODS = frozenset({"tools/list", "tools/call"})
+# Only these JSON-RPC methods touch a tool, so only they need the registry built. tasks/get
+# finishes a task's result with its tool, so the tasks module says which of its methods do.
+_REGISTRY_METHODS = frozenset({"tools/list", "tools/call", *tasks.REGISTRY_METHODS})
 
 
 def _build_tool_registry():
@@ -385,7 +388,8 @@ def handle_mcp():
     MCP server implementation which properly handles JSON serialization.
 
     Endpoint: /api/method/frappe_assistant_core.api.fac_endpoint.handle_mcp
-    Protocol: MCP 2025-06-18 StreamableHTTP
+    Protocol: MCP StreamableHTTP, both eras: the initialize handshake (up to 2025-06-18)
+    and the stateless 2026-07-28 revision (see ``mcp/protocol.py``).
 
     Supports two authentication methods:
     1. OAuth 2.0 Bearer tokens: "Authorization: Bearer <token>" (for web clients)
@@ -407,6 +411,9 @@ def handle_mcp():
             f'Bearer realm="Frappe Assistant Core", resource_metadata="{metadata_url}"'
         )
         return response
+
+    # A new request: who is calling is worked out once below and reused by tools/list.
+    forget_fac_cloud_caller()
 
     # Authenticate the request (supports both OAuth and API key)
     auth_result = _authenticate_mcp_request()

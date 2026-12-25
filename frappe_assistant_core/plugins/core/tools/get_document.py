@@ -19,12 +19,67 @@ Document Retrieval Tool for Core Plugin.
 Retrieves detailed information about specific Frappe documents.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import frappe
 from frappe import _
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.utils.untrusted_output import fence_document
+
+# Repeated on every child row and already known from the parent, so they only cost tokens (#35274)
+CHILD_ROW_BOOKKEEPING = frozenset(
+    {
+        "owner",
+        "creation",
+        "modified",
+        "modified_by",
+        "docstatus",
+        "parent",
+        "parentfield",
+        "parenttype",
+        "doctype",
+    }
+)
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def compact_record(data: Dict[str, Any], fields: List[str] | None = None) -> Dict[str, Any]:
+    """``data`` without empty values or child-row bookkeeping; only ``fields`` (and name) when given.
+
+    Zeros stay: an outstanding amount of 0 means paid, not unknown.
+    """
+    wanted = set(fields) | {"name"} if fields else None
+    compact = {}
+    for key, value in data.items():
+        if _is_empty(value) or (wanted is not None and key not in wanted):
+            continue
+        if isinstance(value, list):
+            value = [_compact_row(row) if isinstance(row, dict) else row for row in value]
+        compact[key] = value
+    return compact
+
+
+def _compact_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in row.items() if k not in CHILD_ROW_BOOKKEEPING and not _is_empty(v)}
+
+
+#: What a successful call returns. Loose on purpose: see BaseTool.outputSchema.
+OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "doctype": {"type": "string"},
+        "name": {"type": "string"},
+        "data": {
+            "type": "object",
+            "description": "The record's fields. A child table is a list of row objects under its fieldname, e.g. data.items.",
+        },
+    },
+}
 
 
 class DocumentGet(BaseTool):
@@ -40,7 +95,11 @@ class DocumentGet(BaseTool):
     def __init__(self):
         super().__init__()
         self.name = "get_document"
-        self.description = "Retrieve detailed information about a specific Frappe document. Use when users ask for details about a particular record they know the name/ID of."
+        self.outputSchema = OUTPUT_SCHEMA
+        self.description = (
+            "Retrieve a specific Frappe document by its name/ID, with its child tables. Empty fields are "
+            "left out, so a field that is missing is empty. Pass fields to get only those fields."
+        )
         self.requires_permission = None  # Permission checked dynamically per DocType
 
         self.inputSchema = {
@@ -53,6 +112,11 @@ class DocumentGet(BaseTool):
                 "name": {
                     "type": "string",
                     "description": "The document name/ID (e.g., 'CUST-00001', 'SINV-00001'). This is the unique identifier for the document.",
+                },
+                "fields": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Only these fields (a child table's fieldname returns its rows). Omit for all.",
                 },
             },
             "required": ["doctype", "name"],
@@ -73,10 +137,8 @@ class DocumentGet(BaseTool):
             }
 
         # Import security validation
-        from frappe_assistant_core.core.security_config import (
-            filter_sensitive_fields,
-            validate_document_access,
-        )
+        from frappe_assistant_core.core.security_config import validate_document_access
+        from frappe_assistant_core.utils.permissions import readable_doc_dict
 
         # Validate document access with comprehensive permission checking
         validation_result = validate_document_access(
@@ -97,11 +159,10 @@ class DocumentGet(BaseTool):
             # Get document
             doc = frappe.get_doc(doctype, name)
 
-            # Convert to dict
-            doc_dict = doc.as_dict()
-
-            # Filter sensitive fields based on user role
-            filtered_doc = filter_sensitive_fields(doc_dict, doctype, user_role)
+            # Only the fields the user may read: permlevel as on Desk (#390), then FAC's sensitive fields
+            filtered_doc = compact_record(readable_doc_dict(doc, user_role), arguments.get("fields"))
+            # what a user's file said, kept on the record, reaches the model fenced (#34003)
+            filtered_doc = fence_document(doctype, filtered_doc)
 
             result = {
                 "success": True,

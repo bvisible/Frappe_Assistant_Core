@@ -26,12 +26,47 @@ Creates email drafts with recipient search, message improvement, and preview.
 """
 
 # //// Neoffice — our send_email (see the note above the docstring).
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 import frappe
-from frappe import _
+from frappe import _, _lt
 
 # //// Neoffice — upstream's send_email imports message_body.as_html_body here; ours builds its own body.
-from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.core.base_tool import BaseTool, one_line
+
+#: How many recipients the confirmation question names before it says "and N more".
+MAX_LISTED_RECIPIENTS = 5
+
+
+# //// Neoffice — upstream's question before a send (its SendEmail.confirmation, _addressees and _listed), as functions:
+# //// in our flow two tools send, send_email with send_now and confirm_send_email. Ours also names the bcc field, which
+# //// upstream's tool does not have, and splits the comma-separated text our fields hold.
+def sending_question(recipients: Any, cc: Any, bcc: Any, subject: Any) -> Optional[str]:
+	"""The question to ask before an email goes out, naming every addressee; None without a recipient."""
+	to = _addressees(recipients)
+	if not to:
+		return None
+	listed = _listed(to)
+	if _addressees(cc):
+		listed = _("{0}, cc {1}").format(listed, _listed(_addressees(cc)))
+	if _addressees(bcc):
+		listed = _("{0}, bcc {1}").format(listed, _listed(_addressees(bcc)))
+	return _("Send the email '{0}' to {1}?").format(one_line(subject), listed)
+
+
+def _addressees(value: Any) -> list:
+	"""The addresses in a recipients, cc or bcc value (a text or a list), whatever else it holds."""
+	if isinstance(value, str):
+		value = value.split(",")
+	elif not isinstance(value, (list, tuple)):
+		value = [] if value is None else [value]
+	return [one_line(v, 60) for v in value if v and str(v).strip()]
+
+
+def _listed(addresses: list) -> str:
+	listed = ", ".join(addresses[:MAX_LISTED_RECIPIENTS])
+	if len(addresses) > MAX_LISTED_RECIPIENTS:
+		listed = _("{0} and {1} more").format(listed, len(addresses) - MAX_LISTED_RECIPIENTS)
+	return listed
 
 
 # //// Neoffice — the tool class below is ours, not upstream's.
@@ -163,6 +198,9 @@ Exemple 4 - Avec CC/BCC:
     Cordialement,
     Administrator"""
 		self.requires_permission = "Email"
+		# Lazy: tool instances outlive a request, so it is translated when read, in that request's language.
+		# //// Neoffice — the verb of upstream's confirmation, for the question of ours (see confirmation()).
+		self.confirmation_verb = _lt("Send")
 
 		self.inputSchema = {
 			"type": "object",
@@ -226,6 +264,16 @@ Exemple 4 - Avec CC/BCC:
 			},
 			"required": ["message"]
 		}
+
+	# //// Neoffice — upstream asks before every send_email; ours sends only with send_now, otherwise it writes a draft and
+	# //// the question comes with confirm_send_email.
+	def confirmation(self, arguments: Dict[str, Any]) -> Optional[str]:
+		if not isinstance(arguments, dict) or not arguments.get("send_now"):
+			return None
+		recipient = arguments.get("recipient")
+		if not recipient and arguments.get("auto_find_recipient") and isinstance(arguments.get("attach_document"), dict):
+			recipient = _("the contact of {0}").format(one_line(arguments["attach_document"].get("name")))
+		return sending_question(recipient, arguments.get("cc"), arguments.get("bcc"), arguments.get("subject"))
 
 	def execute(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
 		"""Prepare and optionally send an email"""

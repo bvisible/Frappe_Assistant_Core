@@ -19,6 +19,32 @@ function makeHandlers(messagesArr) {
 	});
 }
 
+describe("handleToolCallSteps", () => {
+	// The socket events of one script call, as FAC relays the runtime's: start, steps, result.
+	function scriptBlock(stepsEvent) {
+		const msgs = [{ role: "assistant", isStreaming: true, blocks: [], _requestId: "req-1" }];
+		const handlers = makeHandlers(msgs);
+		handlers.handleToolCallStart({ tool_id: "tu-1", tool_name: "run_script", input: { code: "print(1)" } });
+		handlers.handleToolCallSteps({ tool_id: "tu-1", ...stepsEvent });
+		handlers.handleToolCallResult({ tool_id: "tu-1", tool_name: "run_script", status: "success", result: [{ text: "1" }] });
+		return msgs[0].blocks.find((block) => block.id === "tu-1");
+	}
+	const steps = [{ tool_name: "list_documents", input: { doctype: "Customer" }, status: "success" }];
+
+	it("keeps the calls a script made on its block, through the result that follows", () => {
+		const block = scriptBlock({ steps, calls: 300 });
+
+		expect(block.steps).toEqual(steps);
+		expect(block.calls).toBe(300);
+		expect(block.status).toBe("success");
+	});
+
+	it("ignores steps that are not a list, or that are for a call it does not have", () => {
+		expect("steps" in scriptBlock({ steps: "none" })).toBe(false);
+		expect("steps" in scriptBlock({ tool_id: "tu-other", steps })).toBe(false);
+	});
+});
+
 describe("handleWorkflowCreatedEvent", () => {
 	it("appends a workflow_created block to the streaming assistant message", () => {
 		const msgs = [{ role: "assistant", isStreaming: true, blocks: [], _requestId: "req-1" }];
@@ -45,6 +71,41 @@ describe("handleWorkflowCreatedEvent", () => {
 	it("ignores an event with no docname", () => {
 		const msgs = [{ role: "assistant", isStreaming: true, blocks: [], _requestId: "req-1" }];
 		makeHandlers(msgs).handleWorkflowCreatedEvent({ workflow_name: "X" });
+		expect(msgs[0].blocks).toHaveLength(0);
+	});
+});
+
+describe("handleChangesMadeEvent", () => {
+	const note = (name) => ({ doctype: "Note", name, action: "create", undo: "delete" });
+	const streaming = () => [{ role: "assistant", message_id: "m1", isStreaming: true, blocks: [], _requestId: "req-1" }];
+
+	it("adds one changes_made block to the streaming message", () => {
+		const msgs = streaming();
+		makeHandlers(msgs).handleChangesMadeEvent({ session_id: "s1", message_id: "m1", changes: [note("N-1")] });
+		expect(msgs[0].blocks).toHaveLength(1);
+		expect(msgs[0].blocks[0]).toMatchObject({
+			type: "changes_made",
+			changes: [{ doctype: "Note", name: "N-1", action: "create", undo: "delete", undone: false }],
+		});
+		expect(msgs[0].blocks[0].id).toBeTruthy();
+	});
+
+	it("joins later changes to the same block without repeating one", () => {
+		const msgs = streaming();
+		const handlers = makeHandlers(msgs);
+		handlers.handleChangesMadeEvent({ message_id: "m1", changes: [note("N-1")] });
+		msgs[0].blocks[0].changes[0].undone = true;
+		handlers.handleChangesMadeEvent({ message_id: "m1", changes: [note("N-1"), note("N-2")] });
+		expect(msgs[0].blocks).toHaveLength(1);
+		expect(msgs[0].blocks[0].changes.map((c) => [c.name, c.undone])).toEqual([
+			["N-1", true],
+			["N-2", false],
+		]);
+	});
+
+	it("ignores an event with no usable change", () => {
+		const msgs = streaming();
+		makeHandlers(msgs).handleChangesMadeEvent({ message_id: "m1", changes: [{ doctype: "Note" }, "x"] });
 		expect(msgs[0].blocks).toHaveLength(0);
 	});
 });
@@ -108,6 +169,16 @@ describe("recordInteractionDecision with don't-ask-again", () => {
 		handlers.recordInteractionDecision("a", "trusted", "trust", "trust");
 		expect(msgs[0].blocks[1].decision).toBeUndefined();
 		expect(msgs[0].blocks[2].decision.resolution).toBe("trusted");
+	});
+
+	it("never settles an R3 card by trust given on another card", () => {
+		const r3 = card("b", "delete_document", {
+			interrupts: [{ id: "i-b", reason: { type: "approval", level: "R3" } }],
+		});
+		const msgs = turn(card("a", "delete_document"), r3);
+		const batch = makeHandlers(msgs).recordInteractionDecision("a", "trusted", "trust", "trust");
+		expect(batch).toBeNull();
+		expect(msgs[0].blocks[1].decision).toBeUndefined();
 	});
 
 	it("keeps a decision the user already made on another card", () => {

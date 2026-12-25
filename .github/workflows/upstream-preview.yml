@@ -17,5 +17,7 @@ jobs:
       app: frappe_assistant_core
       # //// Neoffice — the same apps as tests.yml: the mirror check stops a preview that differs before any test (09.11.2026)
       install_apps: "erpnext"
+      # //// Neoffice — the same ceiling as tests.yml, for the same mirror check.
+      tests_timeout_minutes: 150
       upstream_preview: true
     secrets: inherit

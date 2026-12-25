@@ -406,6 +406,23 @@ describe("live-turn gate on the realtime dispatcher", () => {
 		expect(store.queuedMessages).toHaveLength(1);
 	});
 
+	it("lists the records a turn created on its message", async () => {
+		store.currentSessionId = "s-gate";
+		api.chat.getLiveTurn.mockResolvedValue(null);
+		await store.sendMessage("Create two notes");
+		const answer = store.messages.at(-1);
+		const t1 = (seq, extra) => ({ session_id: "s-gate", turn: "T1", client_turn: answer._requestId, seq, ...extra });
+
+		handler(t1(1, { event: "stream_start", message_id: "m1" }));
+		handler(t1(2, {
+			event: "changes_made",
+			message_id: "m1",
+			changes: [{ doctype: "Note", name: "N-1", action: "create", undo: "delete" }],
+		}));
+
+		expect(answer.blocks.find((b) => b.type === "changes_made").changes.map((c) => c.name)).toEqual(["N-1"]);
+	});
+
 	it("stops dispatching to an unmounted composable", async () => {
 		const pinia = createPinia();
 		const wrapper = mount(
@@ -421,5 +438,58 @@ describe("live-turn gate on the realtime dispatcher", () => {
 		const spy = vi.spyOn(other, "setStreamDispatcher");
 		wrapper.unmount();
 		expect(spy).toHaveBeenCalledWith(null);
+	});
+});
+
+describe("a result FACO posted when a background job ended (#34416)", () => {
+	let handler;
+
+	beforeEach(() => {
+		window.frappe = {
+			realtime: {
+				on: vi.fn((name, fn) => {
+					if (name === "faco_message_stream") handler = fn;
+				}),
+				off: vi.fn(),
+				task_subscribe: vi.fn(),
+				task_unsubscribe: vi.fn(),
+			},
+		};
+	});
+
+	afterEach(() => {
+		delete window.frappe;
+	});
+
+	function mounted(sessionId) {
+		const pinia = createPinia();
+		mount(
+			defineComponent({
+				setup() {
+					useStreaming();
+					return () => null;
+				},
+			}),
+			{ global: { plugins: [pinia] } }
+		);
+		const chatStore = useChatStore(pinia);
+		chatStore.currentSessionId = sessionId;
+		return vi.spyOn(chatStore, "reconcileFromServer").mockResolvedValue();
+	}
+
+	it("reads the open conversation again, so the message shows without a reload", () => {
+		const reconcile = mounted("s-post");
+
+		handler({ event: "message_posted", session_id: "s-post" });
+
+		expect(reconcile).toHaveBeenCalledWith("s-post");
+	});
+
+	it("leaves another conversation alone", () => {
+		const reconcile = mounted("s-other");
+
+		handler({ event: "message_posted", session_id: "s-post" });
+
+		expect(reconcile).not.toHaveBeenCalled();
 	});
 });

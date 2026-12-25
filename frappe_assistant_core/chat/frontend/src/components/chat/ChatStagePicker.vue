@@ -62,8 +62,12 @@
 		@approve="(blockId, responses) => $emit('approve', blockId, responses)"
 		@reject="(blockId, responses) => $emit('reject', blockId, responses)"
 		@continue="(messageId) => $emit('continue', messageId)"
+		@retry="(userMessage) => $emit('retry', userMessage)"
+		@send-anyway="(message) => $emit('send-anyway', message)"
+		@continue-turn="$emit('continue-turn')"
 		@pin="(messageId) => $emit('pin', messageId)"
 		@unqueue="(id) => $emit('unqueue', id)"
+		@suggest="(text) => $emit('suggestion', text)"
 	/>
 
 	<!-- Loading state while checking registration -->
@@ -118,7 +122,10 @@ defineEmits([
 	"approve",
 	"reject",
 	"continue",
+	"retry",
 	"pin",
 	"unqueue",
+	"send-anyway",
+	"continue-turn",
 ]);
 </script>

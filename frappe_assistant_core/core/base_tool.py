@@ -19,6 +19,7 @@ Base class for all MCP tools with configuration and dependency management.
 """
 
 import json
+import random
 import re
 import time
 import traceback
@@ -88,6 +89,11 @@ def exception_message(exc: BaseException, fallback: Optional[str] = None) -> str
     )
 
 
+#: DocTypes only FAC's own tools write: no administrator can grant a hand edit, so the model is told the tool
+#: (live, 2026-11-20: a hand edit of an import session was refused and the user told to call an administrator)
+ENGINE_OWNED = frozenset({"FAC Import Session"})
+
+
 def permission_error_result(doctype: str, error: str, name: Optional[str] = None) -> Dict[str, Any]:
     """Return the tool result for a permission denial.
 
@@ -102,11 +108,47 @@ def permission_error_result(doctype: str, error: str, name: Optional[str] = None
         "error_type": "permission_error",
         "doctype": doctype,
         "guidance": _("Insufficient permissions for this operation."),
-        "suggestion": _("Contact your system administrator to grant necessary permissions for this DocType"),
+        "suggestion": (
+            _(
+                "Not a permission to ask for: change the mapping with set_column_mapping, and rows or values "
+                "with dry_run_import's fixes. Don't tell the user to contact an administrator."
+            )
+            if doctype in ENGINE_OWNED
+            else _("Contact your system administrator to grant necessary permissions for this DocType")
+        ),
     }
     if name:
         result["name"] = name
     return result
+
+
+def one_line(value: Any, limit: int = 80) -> str:
+    """Return ``value`` as one bounded line of plain text, for a question shown to a person.
+
+    Argument values are data: newlines and runs of whitespace collapse to single spaces and a
+    long value is cut with an ellipsis, so a value cannot add lines or bury the question.
+    """
+    text = " ".join(str(value if value is not None else "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+class InvalidArguments(frappe.ValidationError):
+    """A call's arguments don't fit the tool's input schema. The message is FAC's own, so the MCP
+    server doesn't fence it as file content (#34003)."""
+
+
+#: How many more times a tool call that the database undid is run (retry_on_deadlock tools only).
+LOST_CALL_RETRIES = 2
+
+
+def lost_call_message() -> str:
+    """What a tool call says when the database undid it: a deadlock (MariaDB 1213) or, on MariaDB
+    11.6+ (innodb_snapshot_isolation), "Record has changed since last read" (1020). Frappe raises
+    frappe.QueryDeadlockError for both, and MariaDB has rolled the whole transaction back."""
+    return _(
+        "Another call changed the same records at the same moment, so the database undid this call "
+        "and nothing from it was saved. Call it again, one call at a time."
+    )
 
 
 class BaseTool(ABC):
@@ -123,12 +165,29 @@ class BaseTool(ABC):
         dependencies: List of required dependencies
         default_config: Default configuration values
         audit_executions: Whether each call writes an Assistant Audit Log row
+        confirmation_verb: The one word on the button of the confirmation form ("Delete", "Send").
+            Empty for a tool that never asks.
+        outputSchema: JSON schema of a successful result, or None. To a modern-era client a
+            tool that declares one lists it, and its result is also sent as structuredContent, so
+            the client can read fields without parsing text. Keep it loose: name the fields a
+            caller relies on and leave the rest open, because a client may refuse a result its
+            schema does not allow. Do not also name a field in untrusted_fields unless the schema
+            says it is a string: fencing turns the field's value into one fenced string.
+        retry_on_deadlock: Whether a call the database undid (frappe.QueryDeadlockError) is run
+            again from the start. Only for a tool whose work is all in the database, so a call
+            run twice leaves what one call would: nothing it does outside is lost or doubled.
     """
+
+    #: Result fields that carry the user's file content (dotted paths, "groups[].examples" for
+    #: a field of each list item). The MCP server wraps them in the untrusted-content fence
+    #: before the model reads them (#34003).
+    untrusted_fields: Tuple[str, ...] = ()
 
     def __init__(self):
         self.name: str = ""
         self.description: str = ""
         self.inputSchema: Dict[str, Any] = {}
+        self.outputSchema: Optional[Dict[str, Any]] = None
         self.requires_permission: Optional[str] = None
         # If set, the user must hold at least one of these roles. Enforced in
         # check_permission() (execution) and by the registry (listing), so it
@@ -141,6 +200,8 @@ class BaseTool(ABC):
         # Opt out only for a hidden check that never writes: its row would repeat the input of
         # the write it checks, which that write's own row already records.
         self.audit_executions: bool = True
+        self.retry_on_deadlock: bool = False
+        self.confirmation_verb: str = ""
         self.logger = frappe.logger(self.__class__.__module__)
         self._config_cache: Optional[Dict[str, Any]] = None
 
@@ -161,6 +222,16 @@ class BaseTool(ABC):
         """
         pass
 
+    def confirmation(self, arguments: Dict[str, Any]) -> Optional[str]:
+        """Return the question to put to the user before this call runs, or None to run it at once.
+
+        Called with the raw arguments, before validation, so it must never raise: a lookup that
+        fails or arguments that don't fit answer None, and the tool's own validation reports them.
+        A non-dict argument value or a missing field is malformed too: answer None.
+        The question is one line of data-safe text; wrap values with ``one_line()``.
+        """
+        return None
+
     def validate_arguments(self, arguments: Dict[str, Any]) -> None:
         """
         Validate arguments against input schema.
@@ -178,7 +249,7 @@ class BaseTool(ABC):
         # Check required fields
         for field in required_fields:
             if field not in arguments:
-                frappe.throw(_("Missing required field: {0}").format(field), frappe.ValidationError)
+                frappe.throw(_("Missing required field: {0}").format(field), InvalidArguments)
 
         # Validate field types
         for field, value in arguments.items():
@@ -187,7 +258,7 @@ class BaseTool(ABC):
                 if not self._validate_type(value, expected_type):
                     frappe.throw(
                         _("Invalid type for field {0}: expected {1}").format(field, expected_type),
-                        frappe.ValidationError,
+                        InvalidArguments,
                     )
 
     def check_permission(self) -> None:
@@ -235,12 +306,66 @@ class BaseTool(ABC):
         """
         Safely execute tool with error handling, timing, and audit logging.
 
+        A call the database undid is never reported as a success: MariaDB rolls the whole
+        transaction back on a deadlock, and on 11.6+ on "Record has changed since last read" (two
+        calls at once taking numbers from one naming series). The call is run again when the tool
+        allows it (retry_on_deadlock), otherwise it says that nothing was saved.
+
         Args:
             arguments: Tool arguments
 
         Returns:
             Execution result with success/error status
         """
+        start_time = time.time()
+        tries = 1 + (LOST_CALL_RETRIES if self.retry_on_deadlock else 0)
+        for attempt in range(tries):
+            # No connection, no transaction to undo: a tool run outside a request (a thread of its own)
+            savepoint = None
+            if getattr(frappe.local, "db", None):
+                savepoint = f"fac_tool_call_{frappe.generate_hash(length=8)}"
+                frappe.db.savepoint(savepoint)
+            try:
+                return self._execute_once(arguments)
+            except frappe.QueryDeadlockError as e:
+                self._undo_lost_call(savepoint)
+                lost = e
+                if attempt + 1 < tries:
+                    time.sleep(random.uniform(0.05, 0.25) * (attempt + 1))  # let the other call finish
+        return self._lost_call_response(arguments, lost, time.time() - start_time)
+
+    @staticmethod
+    def _undo_lost_call(savepoint: Optional[str]) -> None:
+        """Undo what is left of a call the database undid. On MariaDB the transaction, and the
+        savepoint with it, is already gone: a full rollback then runs Frappe's own rollback work
+        (caches, files written for the call). A database that only undid the statement (the
+        tests, MariaDB 10.6's lock wait) still holds the savepoint, and the work before the call
+        stays."""
+        if savepoint:
+            try:
+                frappe.db.rollback(save_point=savepoint)
+            except Exception:
+                frappe.db.rollback()
+        frappe.clear_messages()
+
+    def _lost_call_response(self, arguments: Dict[str, Any], error: Exception, execution_time: float):
+        response = {
+            "success": False,
+            "error": lost_call_message(),
+            "error_type": "DatabaseBusy",
+            "own_message": True,  # FAC's own words: nothing of the user's file in it
+            "execution_time": execution_time,
+        }
+        try:
+            self.log_execution(arguments, response, execution_time, status="Error", traceback_str=repr(error))
+        except frappe.QueryDeadlockError:
+            frappe.db.rollback()  # the call already failed: its audit row is the only thing lost
+        self.logger.warning(f"{self.name}: the database undid the call: {error!r}")
+        return response
+
+    def _execute_once(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """One run of the tool, with its audit row. frappe.QueryDeadlockError is raised on to
+        _safe_execute: the database has undone everything this run did."""
         start_time = time.time()
 
         try:
@@ -286,6 +411,9 @@ class BaseTool(ABC):
 
             return response
 
+        except frappe.QueryDeadlockError:
+            raise
+
         except frappe.PermissionError as e:
             execution_time = time.time() - start_time
             error_msg = exception_message(e)
@@ -310,6 +438,8 @@ class BaseTool(ABC):
                 "error_type": "ValidationError",
                 "execution_time": execution_time,
             }
+            if isinstance(e, InvalidArguments):
+                response["own_message"] = True  # FAC's own words: nothing of the user's file in it
 
             self.log_execution(arguments, response, execution_time, status="Error")
 
@@ -412,14 +542,30 @@ class BaseTool(ABC):
         return config
 
     def _get_app_config(self) -> Dict[str, Any]:
-        """Get app-level configuration from hooks"""
-        try:
-            from frappe.utils import get_hooks
+        """Get app-level configuration from the `assistant_tool_configs` hook.
 
-            tool_configs = get_hooks("assistant_tool_configs") or {}
-            return tool_configs.get(self.name, {})
-        except Exception:
-            return {}
+        Each installed app's dict is read as written, in install order, so a
+        later app overrides an earlier one key by key. frappe.get_hooks is not
+        used: it merges dict hooks by turning every value into a list
+        ({"max_rows": [100]}), which hands the tool the wrong type and cannot
+        tell a list-valued setting from the same key set by two apps.
+        """
+        config: Dict[str, Any] = {}
+        for app in frappe.get_installed_apps():
+            try:
+                hooks = frappe.get_module(f"{app}.hooks")
+            except ImportError:
+                continue
+            app_config = (getattr(hooks, "assistant_tool_configs", None) or {}).get(self.name)
+            if app_config is None:
+                continue
+            if not isinstance(app_config, dict):
+                self.logger.warning(
+                    f"Ignoring assistant_tool_configs['{self.name}'] from {app}: expected a dict"
+                )
+                continue
+            config.update(app_config)
+        return config
 
     def _get_site_config(self) -> Dict[str, Any]:
         """Get site-level configuration from site_config.json"""
@@ -500,6 +646,8 @@ class BaseTool(ABC):
                 traceback_str=traceback_str,
                 output_data=sanitized_output,
             )
+        except frappe.QueryDeadlockError:
+            raise  # the database undid the whole call, the tool's work included: never a success
         except Exception as e:
             # Don't fail tool execution due to logging issues
             self.logger.warning(f"Failed to log execution for {self.name}: {str(e)}")

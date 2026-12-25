@@ -36,6 +36,9 @@ from typing import Any, Dict, Optional
 
 from werkzeug.wrappers import Request, Response
 
+from frappe_assistant_core.mcp import confirmation, protocol, skills, tasks
+from frappe_assistant_core.utils.mcp_caller import request_is_from_fac_cloud
+
 # TEMPORARY: old tool names still accepted by tools/call, mapped to their new name.
 # Resolved before the tool is looked up, so an old name gets exactly the new tool's
 # registry entry: the same enabled/role-access filtering, category annotations and
@@ -43,6 +46,8 @@ from werkzeug.wrappers import Request, Response
 # Remove "submit_document" in the release after the one that ships this rename to
 # document_action, once clients have picked up the new name from tools/list.
 TOOL_NAME_ALIASES = {"submit_document": "document_action"}
+
+SERVER_VERSION = protocol.SERVER_VERSION
 
 
 class MCPServer:
@@ -174,6 +179,9 @@ class MCPServer:
         if tool_registry is None:
             tool_registry = self._tool_registry
 
+        # Set before any early return, so nothing from a previous request on this worker survives.
+        protocol.set_request_state()
+
         # Only POST allowed
         if request.method != "POST":
             response.status_code = 405
@@ -190,11 +198,6 @@ class MCPServer:
             )
             return self._error_response(response, None, -32700, f"Parse error: {str(e)}")
 
-        # Populate correlation ids on frappe.local so downstream audit logging
-        # can tag every tool execution with the MCP session and client. See
-        # _populate_correlation_ids for header/initialize param fallback order.
-        self._populate_correlation_ids(request, data)
-
         # Check if notification (no response needed)
         if self._is_notification(data):
             response.status_code = 202  # Accepted
@@ -209,11 +212,17 @@ class MCPServer:
         if request_id is None:
             return self._error_response(response, None, -32600, "Invalid Request: missing id")
 
-        # Route method
+        try:
+            era, caps = protocol.resolve_request(request.headers, data)
+        except protocol.ProtocolError as e:
+            return self._error_response(
+                response, request_id, e.code, e.message, http_status=e.http_status, data=e.data
+            )
+        protocol.set_request_state(era, caps)
+        self._populate_correlation_ids(request, data, era)
+
         method = data.get("method")
         params = data.get("params", {})
-
-        result = None
 
         try:
             if method == "initialize":
@@ -231,25 +240,38 @@ class MCPServer:
                 result = self._handle_resources_list(params, request_id)
             elif method == "resources/read":
                 result = self._handle_resources_read(params, request_id)
+            elif era == "modern" and method in skills.MODERN_METHODS:
+                result = skills.MODERN_METHODS[method](params)
+            elif era == "modern" and method in tasks.METHODS:
+                result = tasks.handle(method, params, tool_registry)
             elif method == "resources/templates/list":
                 result = {"resourceTemplates": []}
             elif method == "prompts/list":
                 result = self._handle_prompts_list(params, request_id)
             elif method == "prompts/get":
                 result = self._handle_prompts_get(params, request_id)
-            elif method == "ping":
+            elif method == "ping" and era == "handshake":
                 result = {}
+            elif method == "server/discover" and era == "modern":
+                result = protocol.discover_result(server_name=self.name, server_version=SERVER_VERSION)
             else:
                 frappe.logger().warning(f"MCP Unknown method: {method}")
-                return self._error_response(response, request_id, -32601, f"Method not found: {method}")
+                status = 404 if era == "modern" else 400
+                return self._error_response(
+                    response, request_id, -32601, f"Method not found: {method}", status
+                )
+        except protocol.ProtocolError as e:
+            return self._error_response(
+                response, request_id, e.code, e.message, http_status=e.http_status, data=e.data
+            )
         except Exception as e:
-            # Log unexpected errors
             frappe.logger().error(
                 f"MCP Handler Error for method '{method}': {str(e)}\n{traceback.format_exc()}"
             )
             return self._error_response(response, request_id, -32603, f"Internal error: {str(e)}")
 
-        # Success response
+        result = protocol.finish_result(era, method, result, self.name, SERVER_VERSION)
+
         return self._success_response(response, request_id, result)
 
     def add_tool(self, tool_dict: Dict):
@@ -263,38 +285,12 @@ class MCPServer:
         """
         self._tool_registry[tool_dict["name"]] = tool_dict
 
-    def _populate_correlation_ids(self, request: Request, data: Dict):
-        """
-        Set `frappe.local.assistant_session_id` and `assistant_client_id`.
-
-        Resolution order for session id:
-            1. `Mcp-Session-Id` request header (MCP streamable HTTP transport)
-            2. `X-Assistant-Session-Id` request header (explicit override)
-            3. A freshly-generated UUID4 (per-request fallback)
-
-        Resolution order for client id:
-            1. `X-Assistant-Client-Id` request header
-            2. `clientInfo.name` from the `initialize` params when present
-            3. `None`
-        """
-        import uuid
-
+    def _populate_correlation_ids(self, request: Request, data: Dict, era: str):
+        """Tag audit logs with the caller's session and client (see protocol.session_id)."""
         import frappe
 
-        session_id = (
-            request.headers.get("Mcp-Session-Id")
-            or request.headers.get("X-Assistant-Session-Id")
-            or str(uuid.uuid4())
-        )
-
-        client_id = request.headers.get("X-Assistant-Client-Id")
-        if not client_id:
-            params = data.get("params") or {}
-            client_info = params.get("clientInfo") or {}
-            client_id = client_info.get("name")
-
-        frappe.local.assistant_session_id = session_id
-        frappe.local.assistant_client_id = client_id
+        frappe.local.assistant_session_id = protocol.session_id(request.headers, era)
+        frappe.local.assistant_client_id = protocol.declared_client_name(request.headers, data)
 
     def _handle_initialize(self, params: Dict) -> Dict:
         """
@@ -320,28 +316,34 @@ class MCPServer:
                 "prompts": {},  # We support prompts (database-driven templates)
                 "resources": {},  # We support resources (skill documents)
             },
-            "serverInfo": {"name": self.name, "version": "2.0.0"},
+            "serverInfo": {"name": self.name, "version": SERVER_VERSION},
         }
 
     def _handle_tools_list(self, params: Dict, tool_registry: Optional[Dict] = None) -> Dict:
         """Handle tools/list request with optional token optimization."""
         import frappe
 
+        # Lazy: task_adapters imports the tools, which import tasks.
+        from frappe_assistant_core.mcp.task_adapters import TASK_TOOLS
+
         if tool_registry is None:
             tool_registry = self._tool_registry
 
         tools_list = []
 
-        # Check skill_mode for token optimization
+        # Replace mode is for FAC Chat, which loads the skill through get_skill; other clients keep full text.
         skill_replace_map = {}
         try:
             settings = frappe.get_single("Assistant Core Settings")
-            if getattr(settings, "skill_mode", "supplementary") == "replace":
+            if getattr(settings, "skill_mode", "supplementary") == "replace" and request_is_from_fac_cloud():
                 from frappe_assistant_core.api.handlers.resources import get_skill_manager
 
                 skill_replace_map = get_skill_manager().get_tool_skill_map(user=frappe.session.user)
         except Exception:
             pass
+
+        packs, pack_of = self._tool_packs()
+        modern = getattr(frappe.local, "mcp_era", None) == "modern"
 
         for tool in tool_registry.values():
             description = tool["description"]
@@ -357,20 +359,92 @@ class MCPServer:
                 "inputSchema": tool["inputSchema"],
             }
 
+            # Modern era only: what a handshake-era client is sent stays as it was.
+            if modern and tool.get("outputSchema"):
+                tool_spec["outputSchema"] = tool["outputSchema"]
+
             # Add annotations if present
             if tool.get("annotations"):
                 tool_spec["annotations"] = tool["annotations"]
 
+            if modern and tool["name"] in TASK_TOOLS:
+                tool_spec["execution"] = {"taskSupport": "optional"}
+
+            if tool["name"] in pack_of:
+                tool_spec["_meta"] = {"fac/pack": pack_of[tool["name"]]}
+
             tools_list.append(tool_spec)
 
-        return {"tools": tools_list}
+        result = {"tools": tools_list}
+
+        # Only AR reads the catalogue; other MCP clients get the listing unchanged.
+        ar_session_id = getattr(frappe.local, "ar_session_id", None)
+        if ar_session_id and packs is not None:
+            listing_meta = self._tool_pack_meta(packs, [t["name"] for t in tools_list], ar_session_id)
+            if listing_meta is not None:
+                result["_meta"] = listing_meta
+
+        return result
+
+    @staticmethod
+    def _tool_packs() -> tuple:
+        """The enabled plugins' tool packs and ``{tool: pack_id}``; ``(None, {})`` when they can't
+        be read, and every tool is then listed as base."""
+        import frappe
+
+        from frappe_assistant_core.core import tool_pack_listing
+        from frappe_assistant_core.utils.plugin_manager import get_plugin_manager
+
+        try:
+            packs = get_plugin_manager().get_tool_packs()
+            return packs, tool_pack_listing.pack_map(packs)
+        except Exception:
+            frappe.logger().warning(
+                "MCP tools/list: tool packs unreadable, listing every tool as base", exc_info=True
+            )
+            return None, {}
+
+    @staticmethod
+    def _tool_pack_meta(packs: list, listed: list, ar_session_id: str) -> Optional[Dict]:
+        """The listing ``_meta`` AR reads: the pack catalogue, the packs this conversation's
+        files want and the user's tool-loading choice. None when it can't be built: tools/list must never fail for it."""
+        import frappe
+
+        from frappe_assistant_core.core import tool_pack_listing
+
+        try:
+            meta = {
+                "fac/packs": tool_pack_listing.catalogue(packs, listed),
+                "fac/wanted_packs": tool_pack_listing.wanted_packs(ar_session_id, frappe.session.user, packs),
+            }
+        except Exception:
+            frappe.logger().warning(
+                "MCP tools/list: tool pack catalogue unreadable, sent without it", exc_info=True
+            )
+            return None
+        meta.update(MCPServer._tool_loading_meta())
+        return meta
+
+    @staticmethod
+    def _tool_loading_meta() -> Dict:
+        """``{"fac/tool_loading": "dynamic" | "all"}`` for the session user; empty when the
+        preference can't be read, which AR treats as dynamic."""
+        import frappe
+
+        from frappe_assistant_core.chat.tool_loading import tool_loading_mode
+
+        try:
+            return {"fac/tool_loading": tool_loading_mode(frappe.session.user)}
+        except Exception:
+            frappe.logger().warning("MCP tools/list: tool loading preference unreadable", exc_info=True)
+            return {}
 
     def _handle_tools_call(self, params: Dict, tool_registry: Optional[Dict] = None) -> Dict:
         """
         Handle tools/call request.
 
-        This is the CRITICAL method that fixes the serialization issue.
-        Uses json.dumps with default=str to handle datetime, Decimal, etc.
+        The result is serialised and shaped by ``mcp/tool_result.py`` (``finish_tool_result``), or
+        becomes a task through ``mcp/tasks.py`` when the client takes tasks.
         """
         import frappe
 
@@ -403,72 +477,18 @@ class MCPServer:
 
         tool = tool_registry[tool_name]
         fn = tool["fn"]
+        if (instead := confirmation.gate(tool_name, tool, params)) is not None:
+            return instead
 
         try:
-            # Execute tool
             frappe.logger().info(f"MCP Executing tool: {tool_name}")
             result = fn(**arguments)
             frappe.logger().info(
                 f"MCP Tool {tool_name} executed successfully, result type: {type(result).__name__}"
             )
 
-            is_error = False
-            if tool.get("safeExecuteEnvelope") and isinstance(result, dict):
-                if result.get("success") is True and "result" in result:
-                    result = result["result"]
-                elif result.get("success") is False:
-                    is_error = True
-                    inner = result.get("result")
-                    result = (
-                        inner
-                        if isinstance(inner, dict)
-                        else {
-                            "success": False,
-                            "error": result.get("error") or "Tool execution failed",
-                            "error_type": result.get("error_type") or "ExecutionError",
-                        }
-                    )
-
-            # Extract image content for vision API (e.g., screenshot tool).
-            # Tools can include _image_content in their result to have the LLM
-            # see the image directly via vision, rather than just getting metadata.
-            image_content = None
-            if isinstance(result, dict):
-                image_content = result.pop("_image_content", None)
-
-            # Serialize the text result (default=str handles datetime, Decimal, etc.)
-            if isinstance(result, str):
-                result_text = result
-            else:
-                result_text = json.dumps(
-                    result,
-                    default=str,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-
-            # Build MCP content blocks
-            content = [{"type": "text", "text": result_text}]
-
-            # Add image block for vision API if tool provided one
-            if image_content and isinstance(image_content, dict):
-                mime_map = {
-                    "jpeg": "image/jpeg",
-                    "jpg": "image/jpeg",
-                    "png": "image/png",
-                    "gif": "image/gif",
-                    "webp": "image/webp",
-                }
-                fmt = image_content.get("format", "jpeg")
-                content.append(
-                    {
-                        "type": "image",
-                        "mimeType": mime_map.get(fmt, f"image/{fmt}"),
-                        "data": image_content["data"],
-                    }
-                )
-
-            return {"content": content, "isError": is_error}
+            # After _safe_execute's deadlock retries, so a queued call makes one task row at most.
+            return tasks.finish_call(tool_name, tool, arguments, result)
 
         except Exception as e:
             error_text = f"Error executing {tool_name}: {str(e)}"
@@ -495,16 +515,25 @@ class MCPServer:
         return response
 
     def _error_response(
-        self, response: Response, request_id: Optional[Any], code: int, message: str
+        self,
+        response: Response,
+        request_id: Optional[Any],
+        code: int,
+        message: str,
+        http_status: int = 400,
+        data: Optional[Dict] = None,
     ) -> Response:
         """Create JSON-RPC error response."""
         import frappe
 
-        response_data = {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+        error = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        response_data = {"jsonrpc": "2.0", "id": request_id, "error": error}
 
         response.data = json.dumps(response_data)
         response.mimetype = "application/json"
-        response.status_code = 400
+        response.status_code = http_status
 
         # Echo MCP-Protocol-Version header if present (2025-06-18 spec)
         incoming_version = frappe.request.headers.get("mcp-protocol-version")
@@ -556,14 +585,10 @@ class MCPServer:
         return handle_resources_list(request_id)
 
     def _handle_resources_read(self, params: Dict, request_id: Any) -> Dict:
-        """
-        Handle resources/read request.
-
-        Returns the content of a specific skill resource by URI.
-        """
+        """Handle resources/read: the content of one skill resource by URI."""
         from frappe_assistant_core.api.handlers.resources import handle_resources_read
 
-        return handle_resources_read(params, request_id)
+        return skills.read_resource(params, lambda p: handle_resources_read(p, request_id))
 
     def _is_notification(self, data: Dict) -> bool:
         """Check if request is a notification (no response needed)."""
