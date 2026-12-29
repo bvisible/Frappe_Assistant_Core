@@ -47,6 +47,7 @@ off). Frappe 15. Upstream supports Frappe 15 and 16 from the same branch: **no s
 | `plugins/core/tools/send_email.py`, `confirm_send_email.py`, `modify_email_draft.py` | draft, then confirm, then send | upstream has a draft step |
 | `core/tool_registry.py`, `utils/migration_hooks.py` | hook `assistant_core_tools`: an app adds one tool to the core set | upstream lets an app register one tool by itself |
 | `core/base_tool.py` | `_sanitize_data` survives a value that contains itself | upstream does |
+| `chat/api/settings/mobile_usage.py` | the two reads of the usage page go through the query builder: Frappe 16 refuses SQL functions as strings in `fields` | upstream does |
 | `www/copilot.py` | the directory `www/copilot/` is removed: it made `/sitemap.xml` answer 500 | upstream restructures `www/copilot` |
 
 ## Contracts

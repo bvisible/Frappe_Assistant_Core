@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import frappe
+from frappe.query_builder import Order
+from frappe.query_builder.functions import Coalesce, Count, Date, Sum
 
 from .._helpers import _safe_error
 
@@ -89,12 +91,17 @@ def get_usage_history(days: int = 30) -> list:
         from frappe.utils import add_days, nowdate
 
         # Get daily message counts
-        history = frappe.get_all(
-            "FAC Chat Message",
-            filters={"user": user, "creation": [">=", add_days(nowdate(), -days)]},
-            fields=["DATE(creation) as date", "count(name) as messages"],
-            group_by="DATE(creation)",
-            order_by="date desc",
+        # //// Neoffice — upstream passes DATE(creation) as a string in `fields`, which Frappe 16 refuses: the
+        # chart was always empty there. The query builder says the same on both versions. Drop once upstream does.
+        message = frappe.qb.DocType("FAC Chat Message")
+        day = Date(message.creation)
+        history = (
+            frappe.qb.from_(message)
+            .select(day.as_("date"), Count(message.name).as_("messages"))
+            .where((message.user == user) & (message.creation >= add_days(nowdate(), -days)))
+            .groupby(day)
+            .orderby(day, order=Order.desc)
+            .run(as_dict=True)
         )
 
         # Format response
@@ -178,13 +185,17 @@ def get_model_usage() -> list:
         user = frappe.session.user
 
         # Get token usage by model from usage logs
-        model_usage = frappe.get_all(
-            "FAC Chat Usage Log",
-            filters={"user": user},
-            fields=["COALESCE(model, 'Unknown') as model_id", "SUM(tokens_total) as tokens_used"],
-            group_by="model",
-            order_by="tokens_used desc",
-            limit_page_length=10,
+        # //// Neoffice — same as above for COALESCE() and SUM(): refused as strings by Frappe 16.
+        log = frappe.qb.DocType("FAC Chat Usage Log")
+        tokens = Sum(log.tokens_total)
+        model_usage = (
+            frappe.qb.from_(log)
+            .select(Coalesce(log.model, "Unknown").as_("model_id"), tokens.as_("tokens_used"))
+            .where(log.user == user)
+            .groupby(log.model)
+            .orderby(tokens, order=Order.desc)
+            .limit(10)
+            .run(as_dict=True)
         )
 
         if not model_usage:
