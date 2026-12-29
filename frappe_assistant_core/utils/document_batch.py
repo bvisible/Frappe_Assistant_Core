@@ -28,6 +28,7 @@ Slack or SMS message, or a job a controller enqueues straight away. A record und
 failed batch may already have sent those, as a single record that fails after saving would.
 """
 
+import re  # //// Neoffice — for forget_definition
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional
 
@@ -258,6 +259,11 @@ def write_all(
         _run_rollback_work(callbacks)
         _restore_commit_callbacks(callbacks)
         _restore_commit_queues(queues)
+        # //// Neoffice — upstream leaves the definition Frappe cached while the list was being written: the row that added the
+        # field is undone, the column was never made, and Frappe 16 goes on answering that the DocType has it (its Custom Field reads
+        # the DocType again before the table changes). Every reader of that DocType would ask the database for a column it lacks.
+        # Remove when upstream forgets it itself.
+        guard.forget_definition()
         raise
     finally:
         if search_setting is _UNSET:
@@ -337,6 +343,13 @@ class _TransactionGuard:
         raise SchemaChangeStopped(
             _("A change to the database schema can't be made inside a list of documents.")
         )
+
+    # //// Neoffice — added method: see write_all's undo
+    def forget_definition(self) -> None:
+        """Drop the cached definition of the DocType whose table a stopped schema change named."""
+        table = re.search(r"`tab([^`]+)`", self.schema_change or "")
+        if table:
+            frappe.clear_cache(doctype=table.group(1))
 
     def check(self, number: int, entry: Dict[str, Any], result: Dict[str, Any], done: str) -> None:
         """After a record is written: raise BatchProblem if it failed, changed the schema or

@@ -626,6 +626,15 @@ class TestUpdateInAPlan(UpdateCase):
         self.assertEqual(import_plan.get_plan(plan).status, "Completed")
 
 
+# //// Neoffice — added function: see TestUpdateFetchedFields.setUp
+def _offers_customer_field(fieldname):
+    from frappe_assistant_core.utils import import_mapping
+
+    return fieldname in {
+        field["fieldname"] for field in import_mapping.build_import_schema("Customer")["fields"]
+    }
+
+
 class TestUpdateFetchedFields(UpdateCase):
     """A field that ``fetch_from`` a linked record is copied back on every save, so an update can't
     change it while the link is set (E2E 2026-10-24, finding 1). Customer's mobile_no and email_id
@@ -636,7 +645,9 @@ class TestUpdateFetchedFields(UpdateCase):
 
     def setUp(self):
         super().setUp()
-        self.fetched = not frappe.get_meta("Customer").get_field("mobile_no").hidden
+        # //// Neoffice — upstream reads whether the field is hidden: our ERPNext 16 shows it, and the import still takes it through
+        # its contacts table, as on any ERPNext 16. What decides is what the import offers.
+        self.fetched = _offers_customer_field("mobile_no")
         # A's primary contact is set the way ERPNext sets it: on the saved customer, which then fetches
         contact = frappe.get_doc(
             {
@@ -790,7 +801,8 @@ class TestUpdateFetchedFields(UpdateCase):
         self.assertEqual(frappe.db.get_value("Customer", {"customer_name": name}, "mobile_no"), "333")
 
     def test_a_hidden_fetched_field_still_can_not_be_mapped(self):
-        if self.fetched:
+        # //// Neoffice — was `if self.fetched`: our ERPNext 16 shows the field, so neither case is this one there
+        if not frappe.get_meta("Customer").get_field("mobile_no").hidden:
             self.skipTest("Customer's mobile_no isn't hidden here")
 
         _session, mapped = self._session(
