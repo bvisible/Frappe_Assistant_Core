@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import frappe
+
+# //// Neoffice — for the two reads below, which Frappe 16 refuses as strings
 from frappe.query_builder import Order
 from frappe.query_builder.functions import Coalesce, Count, Date, Sum
 
@@ -73,8 +75,9 @@ def get_usage_stats() -> dict:
         return {"error": _safe_error(e, "FACO Usage Stats Error")}
 
 
+# //// Neoffice — asks for no right: own rows only, and neoffice_guard refuses a portal account before.
 @frappe.whitelist(methods=["GET"])
-def get_usage_history(days: int = 30) -> list:
+def get_usage_history(days: int = 30) -> list:  # permission-check: ok own rows only
     """
     Get usage history for charts.
 
@@ -173,8 +176,9 @@ def get_subscription_info() -> dict:
         return {"error": _safe_error(e, "FACO Subscription Error")}
 
 
+# //// Neoffice — asks for no right: own rows only, and neoffice_guard refuses a portal account before.
 @frappe.whitelist(methods=["GET"])
-def get_model_usage() -> list:
+def get_model_usage() -> list:  # permission-check: ok own rows only
     """
     Get usage breakdown by AI model.
 
