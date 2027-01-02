@@ -360,19 +360,22 @@ class TestTheCutOffQuestion(StockPlanCase):
         self.code = code
         items = self._items(code)
         content = f"Item,Warehouse,Qty,Rate\n{code},{self.stores},10,5\n".encode()
+        # The name says a day ten days after the cut-off, so it differs from it on any run date;
+        # the cut-off stays today's date, which always lies in a fiscal year of the test site.
+        said_date = frappe.utils.getdate(frappe.utils.add_days(self.date, 10))
+        said = f"{said_date.day}-{said_date.strftime('%b')}"
         named = frappe.get_doc(
-            {"doctype": "File", "file_name": "Closing Stock 30-Sep.csv", "content": content, "is_private": 1}
+            {"doctype": "File", "file_name": f"Closing Stock {said}.csv", "content": content, "is_private": 1}
         ).insert()
         stock = self._run("start_import_session", {"file_id": named.name})["result"]["session_id"]
-        self.assertTrue(self._setup(stock, posting_date="2026-10-01")["success"])
-        self.date = "2026-10-01"
+        self.assertTrue(self._setup(stock, posting_date=self.date)["success"])
         plan = self._plan([stock, items])
 
         asked = next(q for q in self._questions(plan)["result"]["questions"] if q["kind"] == "cut_off")
         approval = self._answered(plan)["approval"]
 
-        self.assertEqual(asked["file_names_say"], {"Closing Stock 30-Sep.csv": "30-Sep"})
-        self.assertTrue(any("30-Sep" in line and "2026-10-01" in line for line in approval["decisions"]))
+        self.assertEqual(asked["file_names_say"], {f"Closing Stock {said}.csv": said})
+        self.assertTrue(any(said in line and self.date in line for line in approval["decisions"]))
 
     def test_one_approval_imports_the_items_then_their_stock(self):
         plan, items, stock = self._planned()
